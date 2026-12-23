@@ -125,6 +125,16 @@ def gimbal_flip() -> bytes:
     return bytes([0x08, 0x03])
 
 
+# ---------------------------------------------------------------- capture (录制)
+# StartCapture { CaptureMode mode = 1 }，StopCapture { ...; CaptureMode mode = 2 }
+def capture_start(mode: int = 1) -> bytes:
+    return tag(1, 0) + varint(mode)
+
+
+def capture_stop(mode: int = 1) -> bytes:
+    return tag(2, 0) + varint(mode)
+
+
 # ---------------------------------------------------------------- fixtures
 
 GET_OPTIONS = bytes.fromhex(
@@ -178,6 +188,10 @@ case(
 
 # 6) 零速 MOVE 仍然带 20 04 尾字段，长度字段为 0
 case("MOVE(0,0) 编码", gimbal_move(0, 0), bytes([0x08, 0x01, 0x12, 0x00, 0x20, 0x04]))
+
+# 7) 录制起停：Start 用 field 1，Stop 用 field 2（写反会被相机拒绝）
+case("START_CAPTURE(mode=1) 编码", capture_start(1), bytes.fromhex("08 01"))
+case("STOP_CAPTURE(mode=1) 编码", capture_stop(1), bytes.fromhex("10 01"))
 
 
 def main() -> int:

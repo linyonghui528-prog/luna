@@ -36,6 +36,7 @@ public final class LunaLink: @unchecked Sendable {
 
     public var onState: ((State) -> Void)?
     public var onAngle: ((GimbalReadback) -> Void)?
+    public var onCaptureStatus: ((CaptureStatus) -> Void)?
     public var onLog: ((String) -> Void)?
 
     public private(set) var state: State = .idle
@@ -58,6 +59,8 @@ public final class LunaLink: @unchecked Sendable {
         case setAngle
         case move
         case authorization
+        case captureStatus
+        case captureAction
         case other
     }
 
@@ -131,6 +134,35 @@ public final class LunaLink: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.state.isReady else { return }
             self.send(code: LunaCommand.gimbalControl, body: LunaGimbalBody.backCenter, kind: .other)
+        }
+    }
+
+    // MARK: - 录制
+
+    /// cmd 4 开始录制，正文 `08 01`。相机在拍照模式下会变成拍一张，看 `onCaptureStatus` 回报的实际状态。
+    public func startRecording(mode: LunaCaptureMode = .normal) {
+        queue.async { [weak self] in
+            guard let self, self.state.isReady else { return }
+            self.log("开始录制（cmd 4, mode \(mode.rawValue)）")
+            self.send(code: LunaCommand.startCapture, body: LunaCaptureBody.start(mode: mode), kind: .captureAction)
+        }
+    }
+
+    /// cmd 5 停止录制，正文 `10 01`（模式在 field 2）。
+    public func stopRecording(mode: LunaCaptureMode = .normal) {
+        queue.async { [weak self] in
+            guard let self, self.state.isReady else { return }
+            self.log("停止录制（cmd 5, mode \(mode.rawValue)）")
+            self.send(code: LunaCommand.stopCapture, body: LunaCaptureBody.stop(mode: mode), kind: .captureAction)
+        }
+    }
+
+    /// 读一次拍摄状态。录制中建议 1 Hz 由外部定时器调用，别更密：
+    /// 相机在写文件时被频繁追问会堆请求。
+    public func requestCaptureStatus() {
+        queue.async { [weak self] in
+            guard let self, self.state.isReady else { return }
+            self.send(code: LunaCommand.getCaptureStatus, body: [], kind: .captureStatus)
         }
     }
 
@@ -244,11 +276,16 @@ public final class LunaLink: @unchecked Sendable {
     }
 
     private func handleMessage(_ message: UCD2Message) {
-        let kind = pending.removeValue(forKey: message.requestID)
-
         if message.isNotification {
+            // 8208 带着裸 CameraCaptureStatus：相机按一下就录、按一下就停，靠它同步按钮状态
+            if message.code == LunaCommand.notificationCaptureStatus,
+               let status = LunaParser.captureStatus(message.body, nested: false) {
+                deliverCaptureStatus(status)
+            }
             return
         }
+
+        let kind = pending.removeValue(forKey: message.requestID)
 
         guard message.isSuccess else {
             if message.isRejected {
@@ -262,6 +299,15 @@ public final class LunaLink: @unchecked Sendable {
             if let readback = LunaParser.gimbalResponse(message.body) {
                 lastAngle = readback
                 deliverAngle(readback)
+            }
+        case .some(.captureStatus):
+            if let status = LunaParser.captureStatus(message.body, nested: true) {
+                deliverCaptureStatus(status)
+            }
+        case .some(.captureAction):
+            // 起停的回复只是 200；真实结果从状态里读，稍后主动问一次
+            queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.requestCaptureStatus()
             }
         case .some(.authorization):
             if let status = LunaParser.authorizationStatus(message.body) {
@@ -293,7 +339,7 @@ public final class LunaLink: @unchecked Sendable {
 
     private func sendHandshake() {
         send(code: LunaCommand.getOptions, body: [], kind: .other)
-        send(code: LunaCommand.getCaptureStatus, body: [], kind: .other)
+        send(code: LunaCommand.getCaptureStatus, body: [], kind: .captureStatus)
         send(code: LunaCommand.setAccessCameraFileState, body: LunaBody.wakeGimbal, kind: .other)
         send(code: LunaCommand.checkAuthorization, body: [], kind: .authorization)
         // 有的固件对 cmd 39 不做回复，兜底 1.5 s 后直接视作就绪
@@ -354,6 +400,11 @@ public final class LunaLink: @unchecked Sendable {
     private func deliverAngle(_ readback: GimbalReadback) {
         let callback = onAngle
         DispatchQueue.main.async { callback?(readback) }
+    }
+
+    private func deliverCaptureStatus(_ status: CaptureStatus) {
+        let callback = onCaptureStatus
+        DispatchQueue.main.async { callback?(status) }
     }
 
     private func log(_ message: String) {

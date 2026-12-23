@@ -9,12 +9,17 @@ import Foundation
 public enum LunaCommand {
     public static let startLiveStream: UInt16 = 1
     public static let stopLiveStream: UInt16 = 2
+    public static let startCapture: UInt16 = 4
+    public static let stopCapture: UInt16 = 5
     public static let getOptions: UInt16 = 8
     public static let getCaptureStatus: UInt16 = 15
     public static let checkAuthorization: UInt16 = 39
     public static let requestAuthorization: UInt16 = 86
     public static let setAccessCameraFileState: UInt16 = 118
     public static let gimbalControl: UInt16 = 226
+
+    /// 相机主动推送的拍摄状态（裸 `CameraCaptureStatus`，不带 requestID）。
+    public static let notificationCaptureStatus: UInt16 = 8208
 
     public enum GimbalAction: UInt64 {
         case move = 1
@@ -96,6 +101,97 @@ public enum LunaGimbalBody {
     }
 }
 
+// MARK: - cmd 4 / 5 录制
+
+/// `insta360.messages.CaptureMode`：开始/停止录制时带的模式。
+///
+/// 只有 `normal = 1` 在实机上被反复验证过；`slowMotion / pureVideo` 取自反编译枚举，
+/// 需要相机当前处于对应拍摄模式才会被接受，因此 App 默认只用 normal。
+public enum LunaCaptureMode: Int, CaseIterable, Sendable {
+    case normal = 1
+    case slowMotion = 9
+    case pureVideo = 11
+
+    public var title: String {
+        switch self {
+        case .normal: return "普通录像"
+        case .slowMotion: return "慢动作"
+        case .pureVideo: return "纯视频"
+        }
+    }
+}
+
+public enum LunaCaptureBody {
+    /// `StartCapture { CaptureMode mode = 1 }` → 普通录像就是 `08 01`。
+    ///
+    /// 注意：这条命令启动的是"相机当前拍摄模式下的拍摄"。相机停在拍照模式时，
+    /// 它拍的是一张照片，不是视频——所以 App 里把返回的 state 显示出来，用状态判断实际发生了什么。
+    public static func start(mode: LunaCaptureMode = .normal) -> [UInt8] {
+        var writer = ProtoWriter()
+        writer.varintField(1, UInt64(mode.rawValue))
+        return writer.bytes
+    }
+
+    /// `StopCapture { ExtraMetadata extra_metadata = 1; CaptureMode mode = 2 }` → 普通录像就是 `10 01`。
+    /// 模式在 field 2，和 Start 的 field 1 不一样，写错相机会拒绝。
+    public static func stop(mode: LunaCaptureMode = .normal) -> [UInt8] {
+        var writer = ProtoWriter()
+        writer.varintField(2, UInt64(mode.rawValue))
+        return writer.bytes
+    }
+}
+
+/// `insta360.messages.CameraCaptureStatus` 的可读快照。
+public struct CaptureStatus: Equatable, Sendable {
+    /// 1 = 正在录制；0 = 待机；4 = 单张拍摄中；2 = 延时摄影…
+    public let state: Int
+    /// 已录制/已拍摄秒数（field 2），相机不报时为 nil。
+    public let seconds: Int?
+    /// 连拍张数（field 3）。
+    public let shots: Int?
+
+    public init(state: Int, seconds: Int? = nil, shots: Int? = nil) {
+        self.state = state
+        self.seconds = seconds
+        self.shots = shots
+    }
+
+    public static let idle = CaptureStatus(state: 0)
+
+    /// 任何非 0 的状态都表示相机正忙（在录或在写文件）。
+    public var isRecording: Bool { state != 0 }
+
+    public var title: String {
+        switch state {
+        case 0: return "待机"
+        case 1: return "录制中"
+        case 2: return "延时摄影"
+        case 4: return "拍照中"
+        case 9: return "HDR 拍摄"
+        case 11: return "静止延时"
+        case 12: return "间隔录像"
+        case 18: return "循环录制"
+        case 20: return "FPV 录制"
+        case 21: return "电影模式录制"
+        case 22: return "慢动作"
+        case 23: return "自拍录制"
+        case 24: return "纯视频录制"
+        default: return "状态 \(state)"
+        }
+    }
+
+    /// `mm:ss`，超过一小时给 `h:mm:ss`。
+    public var elapsedText: String? {
+        guard let seconds, seconds >= 0 else { return nil }
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        let s = seconds % 60
+        return h > 0
+            ? String(format: "%d:%02d:%02d", h, m, s)
+            : String(format: "%02d:%02d", m, s)
+    }
+}
+
 // MARK: - 其他正文
 
 public enum LunaBody {
@@ -158,6 +254,40 @@ public enum LunaParser {
             if next.field == 1 { return next.value.asInt }
         }
         return nil
+    }
+
+    /// 拍摄状态。
+    ///
+    /// 两种到达方式不一样：
+    /// - `cmd 15` 的回复是 `GetCurrentCaptureStatusResp { CameraCaptureStatus status = 1 }`，**套一层** field 1；
+    /// - 通知 8208 直接就是裸 `CameraCaptureStatus`。
+    /// 解析不清这两种形态，读出来的永远是"待机"。
+    public static func captureStatus(_ body: [UInt8], nested: Bool = true) -> CaptureStatus? {
+        var payload = body
+        if nested {
+            var outer = ProtoReader(body)
+            var inner: [UInt8]?
+            while let next = outer.next() {
+                if next.field == 1, case .bytes(let bytes) = next.value { inner = bytes }
+            }
+            guard let unwrapped = inner else { return nil }
+            payload = unwrapped
+        }
+
+        var reader = ProtoReader(payload)
+        var state: Int?
+        var seconds: Int?
+        var shots: Int?
+        while let next = reader.next() {
+            switch next.field {
+            case 1: state = next.value.asInt
+            case 2: seconds = next.value.asInt
+            case 3: shots = next.value.asInt
+            default: break
+            }
+        }
+        guard let state else { return nil }
+        return CaptureStatus(state: state, seconds: seconds, shots: shots)
     }
 }
 

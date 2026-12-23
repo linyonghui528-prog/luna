@@ -8,6 +8,7 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 connectionSection
+                recordingSection
                 trackingSection
                 tuningSection
                 telemetrySection
@@ -39,6 +40,46 @@ struct ContentView: View {
             Text("相机")
         } footer: {
             Text("先在系统设置里加入相机的 Wi-Fi（192.168.42.x），再回来点连接。BLE 配对那一步本原型不做，用官方 App 连过一次即可。")
+        }
+    }
+
+    // MARK: - 录制
+
+    private var recordingSection: some View {
+        Section {
+            Button {
+                model.toggleRecording()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: model.capture.isRecording ? "stop.circle.fill" : "record.circle")
+                        .font(.title3)
+                    Text(model.capture.isRecording ? "停止录制" : "开始录制")
+                    Spacer()
+                    if let elapsed = model.capture.elapsedText {
+                        Text(elapsed)
+                            .monospacedDigit()
+                            .font(.callout)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(model.capture.isRecording ? .red : .accentColor)
+            .disabled(!model.canRecord)
+
+            HStack {
+                Text("相机状态")
+                Spacer()
+                Text(model.capture.title)
+                    .monospacedDigit()
+                    .foregroundStyle(model.capture.isRecording ? .red : .secondary)
+            }
+            Button("刷新状态") { model.refreshCaptureStatus() }
+                .disabled(!model.linkState.isReady)
+        } header: {
+            Text("录制")
+        } footer: {
+            Text("按钮跟的是相机回报的状态，不是本地开关：相机在拍照模式下按「开始」拍的是照片（状态会显示“拍照中”），想录像得先把相机切到录像模式。机身键起停也能同步上。")
         }
     }
 

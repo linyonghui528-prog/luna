@@ -56,6 +56,50 @@ final class LunaCommandTests: XCTestCase {
         XCTAssertEqual(LunaParser.authorizationStatus([0x08, 0x01]), 1)
         XCTAssertNil(LunaParser.authorizationStatus([]))
     }
+
+    // MARK: - 录制
+
+    /// StartCapture 用 field 1，StopCapture 用 field 2 —— 这点写反了相机会直接拒绝。
+    func testCaptureBodies() {
+        XCTAssertEqual(Data(LunaCaptureBody.start()), Data(hex: "08 01"))
+        XCTAssertEqual(Data(LunaCaptureBody.stop()), Data(hex: "10 01"))
+        XCTAssertEqual(Data(LunaCaptureBody.start(mode: .slowMotion)), Data(hex: "08 09"))
+        XCTAssertEqual(Data(LunaCaptureBody.stop(mode: .pureVideo)), Data(hex: "10 0b"))
+    }
+
+    /// cmd 15 的回复把 CameraCaptureStatus 套在 field 1 里；通知 8208 是裸的。
+    func testParseCaptureStatusNestedAndBare() {
+        // 内层：state=1、seconds=42
+        let inner: [UInt8] = [0x08, 0x01, 0x10, 0x2A]
+        // 外层：field 1 长度 4 + 内层
+        let nested: [UInt8] = [0x0A, 0x04] + inner
+
+        let fromReply = LunaParser.captureStatus(nested, nested: true)
+        XCTAssertEqual(fromReply?.state, 1)
+        XCTAssertEqual(fromReply?.seconds, 42)
+        XCTAssertEqual(fromReply?.isRecording, true)
+        XCTAssertEqual(fromReply?.elapsedText, "00:42")
+
+        let fromNotification = LunaParser.captureStatus(inner, nested: false)
+        XCTAssertEqual(fromNotification?.state, 1)
+        XCTAssertEqual(fromNotification?.seconds, 42)
+
+        // 当成裸的解析嵌套帧，只能读到一条没意义的 field 1
+        XCTAssertNotEqual(LunaParser.captureStatus(nested, nested: false)?.state, 1)
+    }
+
+    func testCaptureStatusIdleAndFormatting() {
+        let idle = LunaParser.captureStatus([0x0A, 0x02, 0x08, 0x00], nested: true)
+        XCTAssertEqual(idle?.title, "待机")
+        XCTAssertFalse(idle?.isRecording ?? true)
+        // 相机在待机时不报秒数，所以没有计时文本，而不是 00:00
+        XCTAssertNil(idle?.elapsedText)
+
+        XCTAssertEqual(CaptureStatus(state: 1, seconds: 65).elapsedText, "01:05")
+        XCTAssertEqual(CaptureStatus(state: 1, seconds: 3725).elapsedText, "1:02:05")
+        XCTAssertNil(CaptureStatus(state: 1).elapsedText)
+        XCTAssertEqual(CaptureStatus(state: 4).title, "拍照中")
+    }
 }
 
 final class ReachTests: XCTestCase {

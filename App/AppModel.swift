@@ -23,8 +23,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var logLines: [String] = []
     @Published private(set) var isTracking = false
     @Published private(set) var isAuthorized: Bool?
+    /// 相机回报的录制状态。按钮显示的是"相机实际在做什么"，不是"我刚点了什么"。
+    @Published private(set) var capture = CaptureStatus.idle
+    /// 起停命令刚发出去、还没收到状态回报的这 1 s 内，按钮先禁用，避免连点打架。
+    @Published private(set) var isCapturePending = false
 
     @Published var mode: ControlMode = .velocity { didSet { applyConfiguration() } }
+    @Published var captureMode: LunaCaptureMode = .normal
     @Published var panDegPerSecondPerUnit: Double = 0.72 { didSet { applyConfiguration() } }
     @Published var tiltDegPerSecondPerUnit: Double = 0.60 { didSet { applyConfiguration() } }
     @Published var deadbandDeg: Double = 0.6 { didSet { applyConfiguration() } }
@@ -41,6 +46,8 @@ final class AppModel: ObservableObject {
     private var cameraAngleTimestamp: TimeInterval = 0
     private var tickTimer: Timer?
     private var pollTimer: Timer?
+    private var statusTimer: Timer?
+    private var pendingReleaseWork: DispatchWorkItem?
     private var lastTickTimestamp: TimeInterval = 0
     private var lastSentStick: GimbalCommand?
     private var lastSentAngle: (yaw: Double, pitch: Double)?
@@ -126,6 +133,43 @@ final class AppModel: ObservableObject {
         appendLog("云台回中")
     }
 
+    // MARK: - 录制
+
+    var canRecord: Bool { linkState == .ready && !isCapturePending }
+
+    /// 一个按钮两件事：相机没在录就发 cmd 4，在录就发 cmd 5。
+    /// 判断依据是相机回报的 `capture.isRecording`，不是本地记的开关——手机上按相机机身键
+    /// 起停时，本地开关会立刻和真相对不上。
+    func toggleRecording() {
+        guard linkState.isReady else {
+            appendLog("链路还没就绪，先连上相机再录")
+            return
+        }
+        let shouldStart = !capture.isRecording
+        if shouldStart {
+            link.startRecording(mode: captureMode)
+        } else {
+            link.stopRecording(mode: captureMode)
+        }
+        markCapturePending()
+    }
+
+    /// 相机机身键起停时，App 这边不该再拦一次。直接问一次状态即可。
+    func refreshCaptureStatus() {
+        guard linkState.isReady else { return }
+        link.requestCaptureStatus()
+    }
+
+    private func markCapturePending() {
+        isCapturePending = true
+        pendingReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.isCapturePending = false }
+        }
+        pendingReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
     // MARK: - 定时循环
 
     private func startTimers() {
@@ -204,6 +248,9 @@ final class AppModel: ObservableObject {
         link.onAngle = { [weak self] readback in
             Task { @MainActor in self?.handleAngle(readback) }
         }
+        link.onCaptureStatus = { [weak self] status in
+            Task { @MainActor in self?.handleCaptureStatus(status) }
+        }
         link.onLog = { [weak self] line in
             Task { @MainActor in self?.appendLog(line) }
         }
@@ -212,7 +259,44 @@ final class AppModel: ObservableObject {
     private func handleLinkState(_ state: LunaLink.State) {
         linkState = state
         appendLog("链路状态：\(state)")
+        if state.isReady {
+            startStatusTimer()
+        } else {
+            stopStatusTimer()
+            capture = .idle
+        }
         if !state.isReady { stopTracking() }
+    }
+
+    private func handleCaptureStatus(_ status: CaptureStatus) {
+        let changed = status != capture
+        capture = status
+        if changed {
+            if let elapsed = status.elapsedText {
+                appendLog("拍摄状态：\(status.title)  \(elapsed)")
+            } else {
+                appendLog("拍摄状态：\(status.title)")
+            }
+        }
+    }
+
+    /// 1 Hz 问一次拍摄状态：比等 8208 通知稳，又不至于像 5 Hz 那样在相机写文件时堆请求。
+    private func startStatusTimer() {
+        stopStatusTimer()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.linkState.isReady else { return }
+                self.link.requestCaptureStatus()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        statusTimer = timer
+        link.requestCaptureStatus()
+    }
+
+    private func stopStatusTimer() {
+        statusTimer?.invalidate()
+        statusTimer = nil
     }
 
     private func handleAngle(_ readback: GimbalReadback) {
