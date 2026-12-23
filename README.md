@@ -129,7 +129,7 @@ code:u16le | contentType(=2 protobuf) | identifier:u32le(0x80000000 | requestID)
 | STOP_CAPTURE (5) | `10 01` | 模式在 **field 2**，写反相机会直接拒绝 |
 | GET_CURRENT_CAPTURE_STATUS (15) | 空正文 | 回复是 `GetCurrentCaptureStatusResp{ status=1 }`，状态**套一层** field 1 |
 
-`CameraCaptureStatus`：`state=1`、`capture_time=2`（秒）、`capture_nums=3`（张数）。`state != 0` 表示相机正忙；`1` 录制中、`4` 拍照中。相机还会用通知 **8208** 主动推同一结构，但推送里是**裸**的，不带外层包装——把这两种形态搞混，读出来永远是"待机"。
+`CameraCaptureStatus`：`state=1`、`capture_time=2`（秒）、`capture_nums=3`（张数）。`state` 为 `0`（待机）或 `8`（设置同步中）算空闲，其余都算相机在忙；`1` 录制中、`4` 拍照中。相机还会用通知 **8208** 主动推同一结构，但推送里是**裸**的，不带外层包装——把这两种形态搞混，读出来永远是"待机"。
 
 一个容易踩的坑：`cmd 4` 启动的是"相机当前拍摄模式下的拍摄"，相机停在拍照模式时按下去拍的是照片。所以 App 的按钮跟的是**相机回报的状态**，不是本地开关；机身键起停也能同步。
 

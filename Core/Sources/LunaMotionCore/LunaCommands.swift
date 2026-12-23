@@ -158,8 +158,14 @@ public struct CaptureStatus: Equatable, Sendable {
 
     public static let idle = CaptureStatus(state: 0)
 
-    /// 任何非 0 的状态都表示相机正忙（在录或在写文件）。
-    public var isRecording: Bool { state != 0 }
+    /// 相机空闲的状态码。
+    ///
+    /// `0` 是正常待机；`8`（`SETTINGS_NEW_VALUE`）是改设置时的过渡态——它也在"没在录"，
+    /// 只判 `!= 0` 会导致在相机上调一下参数、App 的按钮就变成"停止录制"。
+    public static let idleStates: Set<Int> = [0, 8]
+
+    /// 有没有在录（在写文件也算忙）。
+    public var isRecording: Bool { !Self.idleStates.contains(state) }
 
     public var title: String {
         switch state {
@@ -167,6 +173,7 @@ public struct CaptureStatus: Equatable, Sendable {
         case 1: return "录制中"
         case 2: return "延时摄影"
         case 4: return "拍照中"
+        case 8: return "设置同步中"
         case 9: return "HDR 拍摄"
         case 11: return "静止延时"
         case 12: return "间隔录像"

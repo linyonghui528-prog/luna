@@ -41,14 +41,27 @@ final class LunaCommandTests: XCTestCase {
     }
 
     func testParseGimbalResponse() {
-        // grf=0, roll=0, pitch=10, yaw=30（float 位模式见上）
-        let body: [UInt8] = [0x15, 0x00, 0x00, 0x20, 0x41, 0x1D, 0x00, 0x00, 0xF0, 0x41]
+        // 回复是 GimbalControlResp { grf=1; roll=2; pitch=3; yaw=4 }：
+        // pitch 10.0 = 0x41200000（field 3, fixed32 → 1d），yaw 30.0 = 0x41f00000（field 4 → 25）
+        let body: [UInt8] = [0x1D, 0x00, 0x00, 0x20, 0x41, 0x25, 0x00, 0x00, 0xF0, 0x41]
         let readback = LunaParser.gimbalResponse(body)
         XCTAssertEqual(readback?.resultFlag, 0)
         XCTAssertEqual(readback?.pitch ?? -1, 10, accuracy: 0.001)
         XCTAssertEqual(readback?.yaw ?? -1, 30, accuracy: 0.001)
 
         XCTAssertEqual(LunaParser.gimbalResponse([0x08, 0x01])?.resultFlag, 1)
+
+        // 带 roll 与 grf 的完整回复：grf=1, roll=-5, pitch=0（零值省略）, yaw=-20
+        let full: [UInt8] = [
+            0x08, 0x01,
+            0x15, 0x00, 0x00, 0xA0, 0xC0,
+            0x1D, 0x00, 0x00, 0x00, 0x00,
+            0x25, 0x00, 0x00, 0xA0, 0xC1,
+        ]
+        let fullReadback = LunaParser.gimbalResponse(full)
+        XCTAssertEqual(fullReadback?.resultFlag, 1)
+        XCTAssertEqual(fullReadback?.roll ?? 0, -5, accuracy: 0.001)
+        XCTAssertEqual(fullReadback?.yaw ?? 0, -20, accuracy: 0.001)
     }
 
     func testAuthorizationStatus() {
@@ -99,6 +112,11 @@ final class LunaCommandTests: XCTestCase {
         XCTAssertEqual(CaptureStatus(state: 1, seconds: 3725).elapsedText, "1:02:05")
         XCTAssertNil(CaptureStatus(state: 1).elapsedText)
         XCTAssertEqual(CaptureStatus(state: 4).title, "拍照中")
+
+        // 8 是改设置时的过渡态，不能当成"在录制"，否则调完参数按钮就错位成"停止录制"
+        XCTAssertFalse(CaptureStatus(state: 8).isRecording)
+        XCTAssertEqual(CaptureStatus(state: 8).title, "设置同步中")
+        XCTAssertTrue(CaptureStatus(state: 1).isRecording)
     }
 }
 
