@@ -19,6 +19,10 @@ final class LiveMonitor: @unchecked Sendable {
         var fps: Double = 0
         var waitingForKeyFrame = false
         var message: String?
+
+        var resolutionText: String {
+            width > 0 && height > 0 ? "\(width)×\(height)" : "—"
+        }
     }
 
     /// 主线程回调。
