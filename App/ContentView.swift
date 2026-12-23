@@ -1,0 +1,174 @@
+import LunaMotionCore
+import SwiftUI
+
+struct ContentView: View {
+    @StateObject private var model = AppModel()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                connectionSection
+                trackingSection
+                tuningSection
+                telemetrySection
+                logSection
+            }
+            .navigationTitle("Luna 体感")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    // MARK: - 连接
+
+    private var connectionSection: some View {
+        Section {
+            HStack {
+                Text("链路")
+                Spacer()
+                Text(stateText)
+                    .foregroundStyle(stateColor)
+                    .monospacedDigit()
+            }
+            if model.linkState.isReady {
+                Button("断开连接", role: .destructive) { model.disconnect() }
+            } else {
+                Button("连接相机") { model.connect() }
+                    .disabled(model.linkState == .connecting || model.linkState == .handshaking)
+            }
+        } header: {
+            Text("相机")
+        } footer: {
+            Text("先在系统设置里加入相机的 Wi-Fi（192.168.42.x），再回来点连接。BLE 配对那一步本原型不做，用官方 App 连过一次即可。")
+        }
+    }
+
+    // MARK: - 体感开关
+
+    private var trackingSection: some View {
+        Section {
+            Button {
+                model.toggleTracking()
+            } label: {
+                Label(model.isTracking ? "停止体感" : "开启体感",
+                      systemImage: model.isTracking ? "stop.circle.fill" : "gyroscope")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(model.isTracking ? .red : .accentColor)
+            .disabled(!model.canTrack && !model.isTracking)
+
+            HStack {
+                Button("校准零位") { model.calibrate() }
+                Spacer()
+                Button("云台回中") { model.recenterGimbal() }
+                    .disabled(!model.linkState.isReady)
+            }
+            .buttonStyle(.bordered)
+
+            Picker("控制模式", selection: $model.mode) {
+                ForEach(ControlMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+        } header: {
+            Text("体感")
+        } footer: {
+            Text("速度闭环：摇杆速度 + 角度读数闭环，实测最平滑。绝对角度：直接下发云台角度，定位准，但固件会把每帧当成一次起步-停止，会按发送率轻微抖动。")
+        }
+    }
+
+    // MARK: - 手感
+
+    private var tuningSection: some View {
+        Section("手感") {
+            VStack(alignment: .leading) {
+                Text("水平灵敏度  \(String(format: "%.2f", model.panDegPerSecondPerUnit)) °/s 每单位")
+                    .font(.footnote)
+                Slider(value: $model.panDegPerSecondPerUnit, in: 0.3...1.4)
+            }
+            VStack(alignment: .leading) {
+                Text("垂直灵敏度  \(String(format: "%.2f", model.tiltDegPerSecondPerUnit)) °/s 每单位")
+                    .font(.footnote)
+                Slider(value: $model.tiltDegPerSecondPerUnit, in: 0.3...1.2)
+            }
+            VStack(alignment: .leading) {
+                Text("死区  \(String(format: "%.1f", model.deadbandDeg))°")
+                    .font(.footnote)
+                Slider(value: $model.deadbandDeg, in: 0...3)
+            }
+            Toggle("反转水平方向", isOn: $model.invertPan)
+            Toggle("反转垂直方向", isOn: $model.invertTilt)
+        }
+    }
+
+    // MARK: - 遥测
+
+    private var telemetrySection: some View {
+        Section("实时数据") {
+            row("手机 yaw", value(model.telemetry.poseYaw, unit: "°"))
+            row("手机 pitch", value(model.telemetry.posePitch, unit: "°"))
+            row("转头角速度", String(format: "%.0f °/s", model.telemetry.poseRate))
+            row("云台 yaw", value(model.telemetry.cameraYaw, unit: "°"))
+            row("云台 pitch", value(model.telemetry.cameraPitch, unit: "°"))
+            row("已下发摇杆", "H \(model.telemetry.sentStick.horizontal) / V \(model.telemetry.sentStick.vertical)")
+            if let angle = model.telemetry.sentAngle {
+                row("已下发角度", String(format: "yaw %.1f° / pitch %.1f°", angle.yaw, angle.pitch))
+            }
+        }
+    }
+
+    // MARK: - 日志
+
+    private var logSection: some View {
+        Section("日志") {
+            if model.logLines.isEmpty {
+                Text("（空）").foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(model.logLines.enumerated().reversed()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    // MARK: - 小工具
+
+    private func row(_ title: String, _ content: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(content).monospacedDigit().foregroundStyle(.secondary)
+        }
+    }
+
+    private func value(_ number: Double?, unit: String) -> String {
+        guard let number else { return "—" }
+        return String(format: "%.1f\(unit)", number)
+    }
+
+    private var stateText: String {
+        switch model.linkState {
+        case .idle: return "未连接"
+        case .connecting: return "连接中"
+        case .handshaking: return "握手中"
+        case .ready: return "就绪"
+        case .failed(let reason): return "失败：\(reason)"
+        case .closed: return "已断开"
+        }
+    }
+
+    private var stateColor: Color {
+        switch model.linkState {
+        case .ready: return .green
+        case .failed: return .red
+        case .connecting, .handshaking: return .orange
+        default: return .secondary
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}

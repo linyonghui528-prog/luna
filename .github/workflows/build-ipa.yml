@@ -1,0 +1,80 @@
+name: build-ipa
+
+# 没有 Mac 也能拿到 IPA：在 GitHub 的 macOS runner 上编出未签名包，
+# 下载后用 Sideloadly / AltStore 用自己的 Apple ID 自签装机。
+#
+# 用法：把本仓库推到 GitHub，Actions → build-ipa → Run workflow，
+# 跑完在页面底部 Artifacts 里下 LunaMotion-unsigned-ipa。
+# 工程放在仓库根目录或任意子目录都行，下面的 locate 步骤会自动找 project.yml。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  unsigned-ipa:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 定位工程目录
+        id: locate
+        run: |
+          set -euo pipefail
+          FILE="$(find . -name project.yml -not -path './.git/*' | head -n 1)"
+          if [ -z "$FILE" ]; then
+            echo "仓库里没找到 project.yml，请确认 LunaMotion 目录已上传" >&2
+            exit 1
+          fi
+          DIR="$(cd "$(dirname "$FILE")" && pwd)"
+          echo "找到工程：$DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: 装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 生成工程
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: xcodegen generate
+
+      - name: 编译（不签名）
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project LunaMotion.xcodeproj \
+            -scheme LunaMotion \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 打包成 ipa
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          APP="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP" ]; then
+            echo "编译产物里没有 .app，先看上面 xcodebuild 的报错" >&2
+            exit 1
+          fi
+          echo "app: $APP"
+          rm -rf Payload LunaMotion-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry LunaMotion-unsigned.ipa Payload
+          ls -lh LunaMotion-unsigned.ipa
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunaMotion-unsigned-ipa
+          path: ${{ steps.locate.outputs.dir }}/LunaMotion-unsigned.ipa
+          if-no-files-found: error

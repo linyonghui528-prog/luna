@@ -1,0 +1,215 @@
+import Foundation
+
+/// Luna Ultra 控制链路上用到的那几条命令，正文按社区实机验证的字节规则构造。
+///
+/// 证据层级（沿用 OpenInstaCine 的标注习惯）：
+/// - `226 MOVE / SET_ANGLE / GET_ANGLE`、`118 唤醒云台`：实机验证过的字节。
+/// - `39 CHECK_AUTHORIZATION`：只有"状态 0 已授权 / 1 待批准"这一层结论，
+///   请求正文的字段布局未经证实，因此本原型只发空正文并读取回复的 field 1。
+public enum LunaCommand {
+    public static let startLiveStream: UInt16 = 1
+    public static let stopLiveStream: UInt16 = 2
+    public static let getOptions: UInt16 = 8
+    public static let getCaptureStatus: UInt16 = 15
+    public static let checkAuthorization: UInt16 = 39
+    public static let requestAuthorization: UInt16 = 86
+    public static let setAccessCameraFileState: UInt16 = 118
+    public static let gimbalControl: UInt16 = 226
+
+    public enum GimbalAction: UInt64 {
+        case move = 1
+        case backCenter = 2
+        case flip = 3
+        case calibrate = 4
+        case setAngle = 5
+        case getAngle = 6
+    }
+}
+
+// MARK: - cmd 226 正文
+
+public enum LunaGimbalBody {
+    /// 摇杆速度指令。
+    ///
+    /// 线上字节：`08 01 | 12 <len> | [field1 = vertical sint32][field2 = horizontal sint32] | 20 04`
+    /// 尾部的 `20 04` 与社区实现（Luna-Ultra-Monitor、LunaPods-Studio）一致，
+    /// 缺失时部分固件不动，因此照抄。
+    public static func move(horizontal: Int, vertical: Int) -> [UInt8] {
+        var nested = ProtoWriter()
+        nested.sint32Field(1, Int32(clamped(command: vertical)))
+        nested.sint32Field(2, Int32(clamped(command: horizontal)))
+
+        var out: [UInt8] = []
+        var action = ProtoWriter()
+        action.varintField(1, LunaCommand.GimbalAction.move.rawValue)
+        out.append(contentsOf: action.bytes)
+        out.append(0x12)
+        out.append(UInt8(nested.bytes.count))
+        out.append(contentsOf: nested.bytes)
+        out.append(0x20)
+        out.append(0x04)
+        return out
+    }
+
+    /// 绝对角度：`08 05 | 2a <len> | Angle{roll=1, pitch=2, yaw=3}`，单位度。
+    /// 云台相对手柄坐标系，yaw 右转为正、pitch 上抬为正、roll 恒读 0。
+    /// 固件拒绝 yaw 超出 -180…180 的目标（回复 grf=0 且不动）。
+    public static func setAngle(roll: Double, pitch: Double, yaw: Double) -> [UInt8] {
+        var angle = ProtoWriter()
+        angle.floatField(1, Float(roll))
+        angle.floatField(2, Float(pitch))
+        angle.floatField(3, Float(yaw))
+
+        var out: [UInt8] = []
+        var action = ProtoWriter()
+        action.varintField(1, LunaCommand.GimbalAction.setAngle.rawValue)
+        out.append(contentsOf: action.bytes)
+        out.append(0x2A)
+        out.append(UInt8(angle.bytes.count))
+        out.append(contentsOf: angle.bytes)
+        return out
+    }
+
+    /// `08 06`
+    public static let getAngle: [UInt8] = {
+        var w = ProtoWriter()
+        w.varintField(1, LunaCommand.GimbalAction.getAngle.rawValue)
+        return w.bytes
+    }()
+
+    /// `08 02`
+    public static let backCenter: [UInt8] = {
+        var w = ProtoWriter()
+        w.varintField(1, LunaCommand.GimbalAction.backCenter.rawValue)
+        return w.bytes
+    }()
+
+    /// `08 03`
+    public static let flip: [UInt8] = {
+        var w = ProtoWriter()
+        w.varintField(1, LunaCommand.GimbalAction.flip.rawValue)
+        return w.bytes
+    }()
+
+    static func clamped(command: Int) -> Int {
+        max(-60, min(60, command))
+    }
+}
+
+// MARK: - 其他正文
+
+public enum LunaBody {
+    /// cmd 118 `{1:5}`：切到拍摄视图，顺带唤醒云台；`{1:1}` 是媒体库态。
+    public static let wakeGimbal: [UInt8] = [0x08, 0x05]
+    /// cmd 118 `{1:1}`
+    public static let mediaLibrary: [UInt8] = [0x08, 0x01]
+    /// cmd 86 `{1:1}`：请求授权，机主在相机屏上点确认。
+    public static let requestAuthorization: [UInt8] = [0x08, 0x01]
+    /// cmd 1：直播推流请求（体感控制不需要图传，留着是为了以后接监看）。
+    public static let startLiveStream: [UInt8] = [
+        0x10, 0x01, 0x20, 0x80, 0xF7, 0x02, 0x38, 0x2B, 0x50, 0x0E, 0x60, 0x01,
+    ]
+}
+
+// MARK: - 回复解析
+
+public struct GimbalReadback: Equatable {
+    /// 1 = 还在趋近目标或目标不可达；0 = 已到位。SET 被接受时也会带 1 和移动前的位姿。
+    public let resultFlag: Int
+    public let roll: Double
+    public let pitch: Double
+    public let yaw: Double
+
+    public init(resultFlag: Int, roll: Double, pitch: Double, yaw: Double) {
+        self.resultFlag = resultFlag
+        self.roll = roll
+        self.pitch = pitch
+        self.yaw = yaw
+    }
+
+    public static let zero = GimbalReadback(resultFlag: 0, roll: 0, pitch: 0, yaw: 0)
+}
+
+public enum LunaParser {
+    /// `GimbalControlResp { int32 grf = 1; float roll = 2; float pitch = 3; float yaw = 4 }`
+    public static func gimbalResponse(_ body: [UInt8]) -> GimbalReadback? {
+        guard !body.isEmpty else { return nil }
+        var reader = ProtoReader(body)
+        var flag = 0
+        var roll = 0.0, pitch = 0.0, yaw = 0.0
+        var sawAny = false
+        while let next = reader.next() {
+            switch next.field {
+            case 1: flag = next.value.asInt ?? 0
+            case 2: roll = Double(next.value.asFloat ?? 0)
+            case 3: pitch = Double(next.value.asFloat ?? 0)
+            case 4: yaw = Double(next.value.asFloat ?? 0)
+            default: break
+            }
+            sawAny = true
+        }
+        return sawAny ? GimbalReadback(resultFlag: flag, roll: roll, pitch: pitch, yaw: yaw) : nil
+    }
+
+    /// cmd 39 的回复：field 1 状态，0 已授权、1 待批准。
+    public static func authorizationStatus(_ body: [UInt8]) -> Int? {
+        var reader = ProtoReader(body)
+        while let next = reader.next() {
+            if next.field == 1 { return next.value.asInt }
+        }
+        return nil
+    }
+}
+
+// MARK: - 可达范围
+
+/// 实测可达范围（固件 1.1.15 / 1.2.7，Roll Lock 模式）。
+public enum LunaReach {
+    /// pitch 实测 -57.3°…+90°
+    public static let pitchMinDeg = -57.0
+    public static let pitchMaxDeg = 89.5
+    /// yaw 是一段约 293° 的圆弧：约 -125.4° 经 ±180/0 到 -58.5°，中间有硬停止缺口。
+    public static let yawGapMinDeg = -125.4
+    public static let yawGapMaxDeg = -58.5
+    /// 解缠后的合法读数区间
+    public static let yawUnwrapMinDeg = -91.5
+    public static let yawUnwrapMaxDeg = 268.5
+
+    public static func clampPitch(_ value: Double) -> Double {
+        min(pitchMaxDeg, max(pitchMinDeg, value))
+    }
+
+    /// 折到 -180…180，并判断是否落在硬停止缺口里。
+    public static func wrapYaw(_ value: Double) -> Double {
+        var v = value.truncatingRemainder(dividingBy: 360)
+        if v > 180 { v -= 360 }
+        if v < -180 { v += 360 }
+        return v
+    }
+
+    /// 缺口两侧各留 `margin` 度的余量：余量是把缺口"撑大"，不是缩小，
+    /// 这样云台不会贴着机械限位走。
+    public static func isYawReachable(_ yaw: Double, margin: Double = 1.0) -> Bool {
+        let v = wrapYaw(yaw)
+        return !(v > yawGapMinDeg - margin && v < yawGapMaxDeg + margin)
+    }
+
+    /// 把目标 yaw 拉回可达区间；落在缺口（含余量）里就贴到最近一侧。
+    public static func clampYaw(_ yaw: Double, margin: Double = 1.0) -> Double {
+        let v = wrapYaw(yaw)
+        guard !isYawReachable(v, margin: margin) else { return v }
+        let lowerEdge = yawGapMinDeg - margin
+        let upperEdge = yawGapMaxDeg + margin
+        let toLowerEdge = abs(v - lowerEdge)
+        let toUpperEdge = abs(v - upperEdge)
+        return toLowerEdge < toUpperEdge ? wrapYaw(lowerEdge) : wrapYaw(upperEdge)
+    }
+
+    /// 从 `current` 出发朝 `target` 走最短弧，避免 SET 跨越缺口。
+    public static func shortestArcTarget(from current: Double, to target: Double) -> Double {
+        var delta = wrapYaw(target - current)
+        if delta > 180 { delta -= 360 }
+        if delta < -180 { delta += 360 }
+        return wrapYaw(current + delta)
+    }
+}

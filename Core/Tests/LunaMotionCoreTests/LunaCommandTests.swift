@@ -1,0 +1,87 @@
+import XCTest
+@testable import LunaMotionCore
+
+final class LunaCommandTests: XCTestCase {
+    /// 手工编码示例（社区文档）：SET_ANGLE pitch 10.0 / yaw 30.0
+    func testSetAngleMatchesDocumentedBytes() {
+        let body = LunaGimbalBody.setAngle(roll: 0, pitch: 10, yaw: 30)
+        XCTAssertEqual(Data(body), Data(hex: "08 05 2a 0a 15 00 00 20 41 1d 00 00 f0 41"))
+    }
+
+    func testSetAngleOmitsZeroRoll() {
+        let body = LunaGimbalBody.setAngle(roll: 0, pitch: 0, yaw: 5)
+        XCTAssertEqual(Data(body), Data(hex: "08 05 2a 05 1d 00 00 a0 40"))
+    }
+
+    /// 与 Luna-Ultra-Monitor 的 move() 逐字节一致
+    func testMoveMatchesCommunityEncoding() {
+        XCTAssertEqual(Data(LunaGimbalBody.move(horizontal: 12, vertical: 4)),
+                       Data(hex: "08 01 12 04 08 08 10 18 20 04"))
+        XCTAssertEqual(Data(LunaGimbalBody.move(horizontal: 0, vertical: 0)),
+                       Data(hex: "08 01 12 00 20 04"))
+    }
+
+    func testMoveClampsToProtocolRange() {
+        let clamped = LunaGimbalBody.move(horizontal: 999, vertical: -999)
+        var reader = ProtoReader(clamped)
+        XCTAssertEqual(reader.next()?.field, 1)
+        guard case .bytes(let nested)? = reader.next()?.value else {
+            return XCTFail("缺少 virtual_rc 子消息")
+        }
+        var inner = ProtoReader(nested)
+        XCTAssertEqual(inner.next()?.value, .varint(119))   // zigzag(-60) = 119
+        XCTAssertEqual(inner.next()?.value, .varint(120))   // zigzag(60) = 120
+    }
+
+    func testAngleActionBodies() {
+        XCTAssertEqual(Data(LunaGimbalBody.getAngle), Data(hex: "08 06"))
+        XCTAssertEqual(Data(LunaGimbalBody.backCenter), Data(hex: "08 02"))
+        XCTAssertEqual(Data(LunaGimbalBody.flip), Data(hex: "08 03"))
+        XCTAssertEqual(Data(LunaBody.wakeGimbal), Data(hex: "08 05"))
+    }
+
+    func testParseGimbalResponse() {
+        // grf=0, roll=0, pitch=10, yaw=30（float 位模式见上）
+        let body: [UInt8] = [0x15, 0x00, 0x00, 0x20, 0x41, 0x1D, 0x00, 0x00, 0xF0, 0x41]
+        let readback = LunaParser.gimbalResponse(body)
+        XCTAssertEqual(readback?.resultFlag, 0)
+        XCTAssertEqual(readback?.pitch ?? -1, 10, accuracy: 0.001)
+        XCTAssertEqual(readback?.yaw ?? -1, 30, accuracy: 0.001)
+
+        XCTAssertEqual(LunaParser.gimbalResponse([0x08, 0x01])?.resultFlag, 1)
+    }
+
+    func testAuthorizationStatus() {
+        XCTAssertEqual(LunaParser.authorizationStatus([0x08, 0x00]), 0)
+        XCTAssertEqual(LunaParser.authorizationStatus([0x08, 0x01]), 1)
+        XCTAssertNil(LunaParser.authorizationStatus([]))
+    }
+}
+
+final class ReachTests: XCTestCase {
+    func testPitchClamp() {
+        XCTAssertEqual(LunaReach.clampPitch(-70), LunaReach.pitchMinDeg)
+        XCTAssertEqual(LunaReach.clampPitch(120), LunaReach.pitchMaxDeg)
+        XCTAssertEqual(LunaReach.clampPitch(20), 20)
+    }
+
+    func testYawGapIsUnreachable() {
+        XCTAssertFalse(LunaReach.isYawReachable(-90))
+        XCTAssertTrue(LunaReach.isYawReachable(0))
+        XCTAssertTrue(LunaReach.isYawReachable(179))
+        XCTAssertTrue(LunaReach.isYawReachable(-160))
+    }
+
+    func testClampYawSnapsToNearestEdge() {
+        // 缺口 -125.4…-58.5，两侧各留 1 度余量
+        XCTAssertEqual(LunaReach.clampYaw(-120), LunaReach.yawGapMinDeg - 1, accuracy: 0.001)
+        XCTAssertEqual(LunaReach.clampYaw(-60), LunaReach.yawGapMaxDeg + 1, accuracy: 0.001)
+    }
+
+    func testWrapKeepsSetInFirmwareRange() {
+        XCTAssertEqual(LunaReach.wrapYaw(200), -160, accuracy: 0.001)
+        XCTAssertEqual(LunaReach.wrapYaw(-200), 160, accuracy: 0.001)
+        // 170 → -170 走最短弧跨 ±180，落点仍是 -170
+        XCTAssertEqual(LunaReach.shortestArcTarget(from: 170, to: -170), -170, accuracy: 0.001)
+    }
+}
