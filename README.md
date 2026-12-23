@@ -67,6 +67,8 @@ cd LunaMotion/Core
 swift test
 ```
 
+31 个测试，当前全通过（含录制命令体、录制状态两种解析形态、计时格式、云台回复字段编号）。CI 里这一步设了 `continue-on-error`，看"绿勾"不算数，要翻日志末尾的 `Executed 31 tests, with 0 failures`。
+
 不装 Swift 也能验证字节层：
 
 ```bash
