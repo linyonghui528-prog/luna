@@ -101,7 +101,7 @@ final class AnnexBTests: XCTestCase {
         XCTAssertEqual(unit.codec, .hevc)
         XCTAssertTrue(unit.isKeyFrame)
         XCTAssertEqual(unit.parameterSets.count, 3)
-        XCTAssertEqual(unit.parameterSets.map { $0.first }, [0x40, 0x42, 0x44])
+        XCTAssertEqual(unit.parameterSets.map { $0.first ?? 0 }, [0x40, 0x42, 0x44])
         XCTAssertEqual(unit.nals.count, 1)
         XCTAssertEqual(unit.nals[0].first, 0x26)
     }

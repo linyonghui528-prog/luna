@@ -145,17 +145,17 @@ public struct AnnexBAssembler {
     }
 
     private mutating func flush(into produced: inout [VideoAccessUnit]) {
-        guard pendingHasPicture, let codec else {
+        guard pendingHasPicture, let currentCodec = codec else {
             pending.removeAll()
             pendingHasPicture = false
             pendingIsKey = false
             return
         }
-        let sets = Self.orderedParameterSets(parameterSets, codec: codec)
+        let sets = Self.orderedParameterSets(parameterSets, codec: currentCodec)
         produced.append(VideoAccessUnit(
             nals: pending,
             parameterSets: sets,
-            codec: codec,
+            codec: currentCodec,
             isKeyFrame: pendingIsKey
         ))
         pending.removeAll()

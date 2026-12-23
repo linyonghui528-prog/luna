@@ -69,7 +69,8 @@ final class LiveMonitor: @unchecked Sendable {
             stats.height = Int(dimensions.height)
             stats.codec = unit.codec
         }
-        guard let format else {
+        let ready = format
+        guard let ready else {
             // 只在拿到关键帧 + 参数集之前跳帧；这不是错误，等就行
             if !stats.waitingForKeyFrame {
                 stats.waitingForKeyFrame = true
@@ -79,7 +80,7 @@ final class LiveMonitor: @unchecked Sendable {
             return
         }
         guard !unit.nals.isEmpty else { return }
-        guard let sample = makeSampleBuffer(unit, format: format) else { return }
+        guard let sample = makeSampleBuffer(unit, format: ready) else { return }
 
         stats.waitingForKeyFrame = false
         stats.frames += 1
@@ -115,7 +116,7 @@ final class LiveMonitor: @unchecked Sendable {
         let sets = unit.parameterSets
         guard sets.count >= (unit.codec == .avc ? 2 : 3) else { return nil }
         // 参数集没变就复用：每帧重建 format description 是白花的开销
-        if let format, cachedSets == sets, cachedCodec == unit.codec { return format }
+        if let cached = format, cachedSets == sets, cachedCodec == unit.codec { return cached }
         var description: CMFormatDescription?
         let buffers = sets.map { Data($0) as NSData }
         let pointers = buffers.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
