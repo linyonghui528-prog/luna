@@ -350,3 +350,61 @@ public enum LunaReach {
         return wrapYaw(current + delta)
     }
 }
+
+// MARK: - cmd 1 / 2 图传（监视器）
+
+/// 图传启停。
+///
+/// 打开监视器要按这个顺序：先 `cmd 118 {1:5}` 让相机切到拍摄视图（不切就没有图传），
+/// 再 `cmd 1` 打开编码器。`cmd 1` 的正文是编码参数，社区实现给了两套：
+/// 主用一套（`field4=48000` 码率、`field7=43`、`field10=14`、`field12=1`），
+/// 相机拒绝时退回另一套（`field6=40 field7=9 field8=1 field9=40 field10=18`）。
+/// 关闭用 `cmd 2` 空正文。
+public enum LunaLiveBody {
+    /// `10 01 20 80 f7 02 38 2b 50 0e 60 01`
+    public static let startPrimary: [UInt8] = {
+        var w = ProtoWriter()
+        w.varintField(2, 1)        // 打开
+        w.varintField(4, 48_000)   // 码率上限
+        w.varintField(7, 43)
+        w.varintField(10, 14)
+        w.varintField(12, 1)
+        return w.bytes
+    }()
+
+    /// `10 01 30 28 38 09 40 01 48 28 50 12`
+    public static let startFallback: [UInt8] = {
+        var w = ProtoWriter()
+        w.varintField(2, 1)
+        w.varintField(6, 40)
+        w.varintField(7, 9)
+        w.varintField(8, 1)
+        w.varintField(9, 40)
+        w.varintField(10, 18)
+        return w.bytes
+    }()
+
+    /// `cmd 2` 空正文
+    public static let stop: [UInt8] = []
+}
+
+/// 图传媒体帧的内层头。
+///
+/// 线上：`payload[0]` 是子流编号，`0x20` 为视频；`payload[1..8]` 是 8 字节附加信息；
+/// `payload[9...]` 才是 Annex-B 码流。
+public enum LunaMedia {
+    public static let videoSubstream: UInt8 = 0x20
+    public static let headerLength = 9
+
+    /// 剥掉内层头，得到裸 H.264/H.265 码流；不是视频子流时返回 nil。
+    public static func videoChunk(from payload: [UInt8]) -> [UInt8]? {
+        guard payload.count > headerLength else { return nil }
+        guard payload[0] == videoSubstream else { return nil }
+        return Array(payload[headerLength...])
+    }
+
+    /// 子流编号，日志用。
+    public static func substream(of payload: [UInt8]) -> UInt8? {
+        payload.first
+    }
+}

@@ -28,6 +28,17 @@ final class AppModel: ObservableObject {
     /// 起停命令刚发出去、还没收到状态回报的这 1 s 内，按钮先禁用，避免连点打架。
     @Published private(set) var isCapturePending = false
 
+    // MARK: 监视器
+
+    /// 图传画面统计（分辨率、帧数、码率…），来自解码管线。
+    @Published private(set) var live = LiveMonitor.Snapshot()
+    @Published private(set) var liveFPS: Double = 0
+    /// 用户/自动打开了图传（相机端编码器开着）。
+    @Published private(set) var isLiveOn = false
+    @Published private(set) var liveFallbackTried = false
+    /// 画面渲染层，交给 SwiftUI 的预览视图挂载。
+    let previewSurface = PreviewSurface()
+
     @Published var mode: ControlMode = .velocity { didSet { applyConfiguration() } }
     @Published var captureMode: LunaCaptureMode = .normal
     @Published var panDegPerSecondPerUnit: Double = 0.72 { didSet { applyConfiguration() } }
@@ -38,6 +49,9 @@ final class AppModel: ObservableObject {
 
     private let link = LunaLink()
     private let motion = MotionSource()
+    private let monitor = LiveMonitor()
+    private let liveStatsFormatter = ByteCountFormatter()
+    private var liveWatchdog: DispatchWorkItem?
     private var controller = GimbalController()
     private var mapper = AttitudeMapper()
     private var kinematics = PoseKinematics()
@@ -55,6 +69,7 @@ final class AppModel: ObservableObject {
     init() {
         wireLink()
         wireMotion()
+        wireMonitor()
         applyConfiguration()
     }
 
@@ -170,6 +185,105 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
+    // MARK: - 监视器
+
+    var canMonitor: Bool { linkState.isReady }
+
+    /// 监视器开关。打开会先让相机切到拍摄视图，再开图传编码器。
+    func toggleMonitor() {
+        if isLiveOn {
+            stopMonitor(notifyCamera: true)
+        } else {
+            startMonitor()
+        }
+    }
+
+    func startMonitor(fallback: Bool = false) {
+        guard linkState.isReady else {
+            appendLog("链路还没就绪，先连上相机再看画面")
+            return
+        }
+        liveFallbackTried = fallback
+        isLiveOn = true
+        monitor.reset()
+        previewSurface.flush()
+        link.startLiveStream(fallback: fallback)
+        scheduleLiveWatchdog()
+    }
+
+    /// `notifyCamera = false` 用于链路已断（相机那头不用再发 cmd 2）。
+    func stopMonitor(notifyCamera: Bool = true) {
+        guard isLiveOn || link.videoBytes > 0 else { return }
+        liveWatchdog?.cancel()
+        liveWatchdog = nil
+        isLiveOn = false
+        if notifyCamera, linkState.isReady { link.stopLiveStream() }
+        monitor.reset()
+        previewSurface.flush()
+        live = LiveMonitor.Snapshot()
+        liveFPS = 0
+        appendLog("监视器已关闭")
+    }
+
+    /// 开了图传但 6 s 没画面：多半是相机不吃主用那套编码参数，换备用参数再试一次。
+    private func scheduleLiveWatchdog() {
+        liveWatchdog?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isLiveOn, self.live.frames == 0 else { return }
+                guard !self.liveFallbackTried else {
+                    self.appendLog("图传开了但一直没画面：检查相机是否在拍摄视图、是否被别的 App 占着连接")
+                    return
+                }
+                self.appendLog("图传 6 秒没画面，换备用编码参数重试")
+                self.startMonitor(fallback: true)
+            }
+        }
+        liveWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+    }
+
+    private func wireMonitor() {
+        // 图传片段到达时链路队列直接在跑，这里只把字节丢进解码管线，不做格式化
+        let monitor = self.monitor
+        let surface = self.previewSurface
+        link.onVideoChunk = { chunk in monitor.ingest(chunk) }
+
+        monitor.onSnapshot = { [weak self] snapshot in
+            // monitor 已在主线程回调，这里再显式跳一次活动 actor，保持和其余回调一致
+            Task { @MainActor in self?.applyLiveSnapshot(snapshot) }
+        }
+        monitor.onSample = { sample in
+            surface.enqueue(sample)
+        }
+        link.onLiveStreamRejected = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isLiveOn, !self.liveFallbackTried else { return }
+                self.appendLog("相机拒绝了主用编码参数，换备用参数")
+                self.startMonitor(fallback: true)
+            }
+        }
+    }
+
+    private func applyLiveSnapshot(_ snapshot: LiveMonitor.Snapshot) {
+        live = snapshot
+        liveFPS = snapshot.fps
+        if snapshot.frames == 1 {
+            appendLog("图传第一帧：\(snapshot.codec?.title ?? "?") \(snapshot.width)×\(snapshot.height)")
+        }
+    }
+
+    var liveSummaryText: String {
+        guard isLiveOn else { return "监视器关闭" }
+        if let message = live.message { return message }
+        guard live.frames > 0 else { return "已开图传，等画面…" }
+        return "\(live.resolutionText) · \(String(format: "%.0f", liveFPS)) fps · \(live.codec?.title ?? "?")"
+    }
+
+    var liveBytesText: String {
+        liveStatsFormatter.string(fromByteCount: Int64(live.bytes))
+    }
+
     // MARK: - 定时循环
 
     private func startTimers() {
@@ -261,9 +375,16 @@ final class AppModel: ObservableObject {
         appendLog("链路状态：\(state)")
         if state.isReady {
             startStatusTimer()
+            // 连上就把监视器打开：这是台监视器，不打开等于黑屏
+            if !isLiveOn { startMonitor() }
         } else {
             stopStatusTimer()
             capture = .idle
+            liveWatchdog?.cancel()
+            liveWatchdog = nil
+            if isLiveOn || link.videoBytes > 0 {
+                stopMonitor(notifyCamera: false)
+            }
         }
         if !state.isReady { stopTracking() }
     }

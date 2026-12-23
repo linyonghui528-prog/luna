@@ -3,11 +3,13 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
             Form {
                 connectionSection
+                monitorSection
                 recordingSection
                 trackingSection
                 tuningSection
@@ -16,6 +18,50 @@ struct ContentView: View {
             }
             .navigationTitle("Luna 体感")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: scenePhase) { phase in
+                if phase != .active, model.isLiveOn {
+                    model.stopMonitor(notifyCamera: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - 监视器
+
+    private var monitorSection: some View {
+        Section {
+            LivePreviewView(surface: model.previewSurface)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .background(Color.black)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(alignment: .topLeading) {
+                    if !model.isLiveOn {
+                        Text(model.linkState.isReady ? "监视器关闭" : "先连接相机")
+                            .font(.caption)
+                            .padding(6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(8)
+                    }
+                }
+
+            Button {
+                model.toggleMonitor()
+            } label: {
+                Label(model.isLiveOn ? "关闭监视器" : "打开监视器",
+                      systemImage: model.isLiveOn ? "video.slash" : "video")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(model.isLiveOn ? .red : .accentColor)
+            .disabled(!model.canMonitor && !model.isLiveOn)
+
+            row("画面", model.liveSummaryText)
+            row("已收码流", model.liveBytesText)
+        } header: {
+            Text("监视器")
+        } footer: {
+            Text("画面走相机同一条 TCP 链路（子流 0x20，H.264/H.265 由系统解）。连上会自动开；退到后台会关，免得相机一直编码发热。开不出画面时先确认相机停在拍摄视图、没有别的 App 占着连接。")
         }
     }
 

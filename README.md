@@ -16,14 +16,18 @@ GitHub 上没有现成的"iPhone 陀螺仪 → Luna Ultra"仓库。现有项目�
 | `JamesWu2023/LunaPods-Studio` | 姿态 → 云台的控制律形状（角速度 + 加速度前馈 + 位置误差）、失效即停的安全策略 |
 | `erik-sutton95/OpenInstaCine` | 真实抓包帧夹具，用来把校验和与分帧钉死 |
 | `apatassini/Insta360luna` | 录制命令（cmd 4 / 5 的正文形态）、cmd 15 状态字段（state / 秒数 / 张数）与 8208 推送 |
+| `song-pt/Luna-Ultra-Monitor` | 图传（监视器）那一段：cmd 118 → cmd 1 的开流顺序、编码参数两套、媒体帧 9 字节内层头与子流 `0x20`、Annex-B 分包策略 |
+| `jerryt92/LunaScope` | 图传在同一个 TCP 会话里跑、关预览要发 cmd 2 空正文这一结论 |
 
 ## 目录
 
 ```
 LunaMotion/
-├── App/                          SwiftUI App（连接、开关、灵敏度、遥测、日志）
-│   ├── AppModel.swift            30 Hz 出指令 / 10 Hz 读角度
+├── App/                          SwiftUI App（监视器、连接、开关、灵敏度、遥测、日志）
+│   ├── AppModel.swift            30 Hz 出指令 / 10 Hz 读角度 / 自动开图传
 │   ├── ContentView.swift
+│   ├── LiveMonitor.swift         Annex-B → CMSampleBuffer（压缩样本直喂解码层）
+│   ├── LivePreviewView.swift     AVSampleBufferDisplayLayer 宿主
 │   ├── LunaMotionApp.swift
 │   ├── MotionSource.swift        CoreMotion 封装
 │   └── Info.plist                本地网络 + 运动权限说明
@@ -32,7 +36,8 @@ LunaMotion/
 │   ├── Sources/LunaMotionCore/
 │   │   ├── UCD2.swift            分帧 + 校验和 + 粘包重组
 │   │   ├── ProtobufWire.swift    只够用的 protobuf 读写
-│   │   ├── LunaCommands.swift    cmd 226 正文、回复解析、可达范围
+│   │   ├── LunaCommands.swift    cmd 226 正文、回复解析、可达范围、图传启停正文
+│   │   ├── AnnexB.swift          图传码流：H.264/H.265 判定 + 帧组装 + AVCC
 │   │   ├── LunaLink.swift        TCP 会话状态机（preface → greeting → 握手 → ready）
 │   │   ├── HeadPose.swift        四元数 → yaw/pitch、校准、滑窗角速度
 │   │   └── GimbalController.swift 两种控制模式 + 限位保护
@@ -47,7 +52,9 @@ LunaMotion/
 
 **先做这一步**：iPhone 在系统设置里加入相机热点（`192.168.42.x` 网段），并用官方 App 连过一次（授权凭证由 BLE 配对产生，本原型不实现 BLE）。
 
-进 App 后的顺序：连上 → 「录制」区确认「相机状态」是"待机" → 要录像就先在相机上切到录像模式 → 点「开始录制」（按钮会变成红色「停止录制」，右侧跟秒表走）→ 再开体感推云台。录完点「停止录制」。
+进 App 后的顺序：连上 → 监视器会自动开（画面在第一屏）→ 「录制」区确认「相机状态」是"待机" → 要录像就先在相机上切到录像模式 → 点「开始录制」（按钮会变成红色「停止录制」，右侧跟秒表走）→ 再开体感推云台。录完点「停止录制」。
+
+监视器开不出画面时：先确认相机停在拍摄视图（不是媒体库、不是关机），再把别的连过相机的 App（官方 App、别的监视器）退掉——相机同时只认一个客户端。
 
 方式一，已有 Xcode：新建 iOS App 工程（SwiftUI，iOS 16+），把 `App/` 里的 4 个 swift 文件加进去，`Core` 用 *File → Add Package Dependencies → Add Local* 添加，然后对照 `project.yml` 改 `Info.plist` 相关键。
 
@@ -135,6 +142,21 @@ code:u16le | contentType(=2 protobuf) | identifier:u32le(0x80000000 | requestID)
 
 一个容易踩的坑：`cmd 4` 启动的是"相机当前拍摄模式下的拍摄"，相机停在拍照模式时按下去拍的是照片。所以 App 的按钮跟的是**相机回报的状态**，不是本地开关；机身键起停也能同步。
 
+### 监视器 / 图传（cmd 118 → cmd 1 → cmd 2）
+
+图传不是另开一路 RTSP，而是**复用同一条 TCP 6666 会话**：相机把视频帧当作 UCD2 的 `type=1` 帧塞回来。开流三步：
+
+| 步骤 | 命令 | 正文 | 说明 |
+|---|---|---|---|
+| 1 | cmd 118 | `08 05` | 切拍摄视图。相机不在这个视图时开图传没有画面 |
+| 2 | cmd 1 | `10 01 20 80 f7 02 38 2b 50 0e 60 01` | `field2=1` 开、`field4=48000` 码率、`field7=43`、`field10=14`、`field12=1` |
+| 2' | cmd 1（备用） | `10 01 30 28 38 09 40 01 48 28 50 12` | 相机拒绝上面那套时用：`field6=40 field7=9 field8=1 field9=40 field10=18` |
+| 3 | cmd 2 | 空正文 | 关流。**必须发**，否则相机一直编码，发热和耗电都算在你头上 |
+
+媒体帧的内层头是 **9 字节**：`payload[0]` 是子流号（`0x20` = 视频），`payload[1..8]` 是附加信息，`payload[9...]` 才是 Annex-B 码流。子流判断错，会把缩略图当视频喂给解码器。
+
+码流可能是 H.264 也可能是 H.265（不同固件不一样），所以不能用 NAL 类型硬编码去判，得先看参数集：`0x67/0x68` → H.264；`0x40/0x42/0x44`（且头字节最低位为 0）→ H.265。分包按"媒体包即 NAL 对齐"处理，帧边界靠 `first_mb_in_slice` / `first_slice_segment_in_pic_flag` 判定。
+
 可达范围（实测，Roll Lock）：
 
 - pitch `-57.3° … +90°`
@@ -176,7 +198,9 @@ u = \mathrm{clamp}\left(\frac{\dot{\theta}_{cmd}}{k},\ -60,\ 60\right),\quad k_{
 - 分帧：按协议字段重建 GET_OPTIONS，与抓包帧**逐字节相同**；任意切分点都能重组；坏校验和能跳过并恢复
 - 命令正文：SET_ANGLE(pitch=10, yaw=30) 与文档手工编码示例一致；MOVE 与社区实现逐字节一致
 - 控制律与坐标映射：单元测试覆盖死区、斜率、限位拦截、失效降速、校准后转向符号
-- 录制命令：`START_CAPTURE` (`08 01`) / `STOP_CAPTURE` (`10 01`) 字节有单测和 `verify_protocol.py` 双重校验（13/13 通过）；cmd 15 嵌套回复与 8208 裸推送两种形态都有解析测试，计时格式 `mm:ss` / `h:mm:ss` 有断言
+- 录制命令：`START_CAPTURE` (`08 01`) / `STOP_CAPTURE` (`10 01`) 字节有单测和 `verify_protocol.py` 双重校验（17/17 通过）；cmd 15 嵌套回复与 8208 裸推送两种形态都有解析测试，计时格式 `mm:ss` / `h:mm:ss` 有断言
+- 图传启动：`verify_protocol.py` 用主用参数 + 我们的编码器**逐字节重建**了社区抓包的那条 cmd 1 帧（`LUNA_LIVE_START`），校验和与整帧都相同；备用参数、`cmd 2` 空正文（长度字段必须是 9）也有断言
+- 码流组装：H.264 / H.265 判定、参数集分离（不进样本）、关键帧识别、帧边界切分、AVCC 长度前缀、垃圾字节不产帧、`reset()` 清参数集，都有单测
 - 编译：GitHub 的 `macos-latest` runner 上 `xcodegen generate` + `xcodebuild -sdk iphoneos` 全绿，产出 arm64、iOS 16+ 的未签名 `.app` 并打包成 `.ipa`
 - 产物结构：`Payload/LunaMotion.app` 内含 `LunaMotion`（534 KB，Mach-O 头 `CF FA ED FE` / cpu `0x0100000C` = arm64）、`Info.plist`（bundle id `dev.lunamotion.app`，`MinimumOSVersion 16.0`，Bonjour `_insta360._tcp` 与中文权限说明都在）、`PkgInfo`；无 `_CodeSignature`、无 `embedded.mobileprovision`
 
@@ -184,6 +208,7 @@ u = \mathrm{clamp}\left(\frac{\dot{\theta}_{cmd}}{k},\ -60,\ 60\right),\quad k_{
 
 - **没有上真机**：姿态映射的正负号在实机上可能需要用界面上的两个"反转"开关纠正
 - **录制开关没上真机**：`cmd 4` / `cmd 5` 的字节与社区实现一致、状态解析有单测，但相机是否在你那台固件上接受 `mode=1` 还得实测一次。第一次试按「开始录制」后看「相机状态」是不是变成"录制中"，没变就看日志里 `命令 4 被拒绝`
+- **监视器没上真机**：开流命令逐字节对上了社区抓包，Annex-B 组装和 H.264/H.265 判定有单测，但"相机回的第一帧是不是 IDR、码流是哪一种编码"只能实机才知道。App 里已经把这两种情况都做成可观察的：画面区上面的小字会显示"等待关键帧"或具体编码 + 分辨率 + fps
 - BLE 配对授权没做，`cmd 39` 的请求正文布局未经证实（只发了空正文读回复的 field 1）
 
 ## 排查表
@@ -199,6 +224,10 @@ u = \mathrm{clamp}\left(\frac{\dot{\theta}_{cmd}}{k},\ -60,\ 60\right),\quad k_{
 | 靠近某个角度就卡住不动 | 正常，那是 yaw 硬停止缺口，限位保护生效了 |
 | 按「开始录制」变成拍照 | 相机在拍照模式，`cmd 4` 拍的是当前模式的产物；先把相机切到录像 |
 | 「相机状态」一直是"待机" | 相机没回 cmd 15，或回了裸结构（8208）却被当嵌套解析；看日志有没有"拍摄状态"行 |
+| 监视器黑屏、日志有"等待关键帧" | 开流命令到了但码流里没有 IDR；关掉监视器等 6 s，App 会自动换备用编码参数重试一次 |
+| 监视器黑屏、日志没有任何图传相关行 | 相机不在拍摄视图，或别的 App 占着连接（相机同时只认一个客户端） |
+| 画面出来几秒后卡住 | Wi-Fi 带宽不够（看图传状态里的 Mb/s）。把手机贴近相机，或关掉云台以外的占用 |
+| 一退到后台画面就没了 | 正常行为，退后台会发 `cmd 2` 关流，防止相机持续编码发热。回前台重新打开监视器即可 |
 
 ## 许可证与出处
 
@@ -208,5 +237,6 @@ u = \mathrm{clamp}\left(\frac{\dot{\theta}_{cmd}}{k},\ -60,\ 60\right),\quad k_{
 - `JamesWu2023/LunaPods-Studio`（MIT）
 - `erik-sutton95/OpenInstaCine`（Apache-2.0）
 - `CaptRauti/LunaBridge`、`derrickyau9/insta360-luna-ultra-reverse-engineering`
+- `song-pt/Luna-Ultra-Monitor`（Apache-2.0，图传命令与码流分包）、`jerryt92/LunaScope`（图传同链路、关预览发 cmd 2）
 
 非官方项目，与影石（Insta360）无关。云台有机械限位，第一次试机请把灵敏度调到最低、手放近一点随时能停。

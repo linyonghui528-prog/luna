@@ -193,6 +193,30 @@ case("MOVE(0,0) 编码", gimbal_move(0, 0), bytes([0x08, 0x01, 0x12, 0x00, 0x20,
 case("START_CAPTURE(mode=1) 编码", capture_start(1), bytes.fromhex("08 01"))
 case("STOP_CAPTURE(mode=1) 编码", capture_stop(1), bytes.fromhex("10 01"))
 
+# 8) 图传：主用编码参数逐字节复原社区抓包的那条 cmd 1
+#    body = field2=1 / field4=48000(码率) / field7=43 / field10=14 / field12=1
+LIVE_PRIMARY = bytes.fromhex("10 01 20 80 f7 02 38 2b 50 0e 60 01")
+LIVE_FALLBACK = bytes.fromhex("10 01 30 28 38 09 40 01 48 28 50 12")
+case(
+    "重建 LUNA_LIVE_START 抓包帧",
+    message(0x52, 1, LIVE_PRIMARY, 0x4D),
+    LUNA_LIVE_START,
+)
+case("START_LIVE 备用参数编码", LIVE_FALLBACK, bytes.fromhex("10 01 30 28 38 09 40 01 48 28 50 12"))
+
+# 关图传是 cmd 2 空正文：帧里只剩 9 字节内层头，长度字段必须正好是 9
+STOP_LIVE = message(0x11, 2, b"", 10)
+case(
+    "STOP_LIVE 长度字段=9",
+    struct.pack("<I", struct.unpack_from("<I", STOP_LIVE, 8)[0]),
+    struct.pack("<I", 9),
+)
+case(
+    "STOP_LIVE 校验和",
+    struct.pack("<I", checksum(STOP_LIVE[:-4])),
+    STOP_LIVE[-4:],
+)
+
 
 def main() -> int:
     failures = 0
