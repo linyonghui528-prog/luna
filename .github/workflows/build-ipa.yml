@@ -42,7 +42,7 @@ jobs:
         # 单测挂了不拦打包：先保证有包可试，结果看日志里的 "Executed N tests"
         continue-on-error: true
         working-directory: ${{ steps.locate.outputs.dir }}/Core
-        run: swift test 2>&1 | tail -n 80
+        run: swift test
 
       - name: 装 XcodeGen
         run: brew install xcodegen

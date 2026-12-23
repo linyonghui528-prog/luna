@@ -71,7 +71,7 @@ final class GimbalControllerTests: XCTestCase {
         var last = GimbalCommand.stopped
         for _ in 0..<10 {
             if case .stick(let command) = controller.step(
-                input(yaw: nil, cameraYaw: 0, poseAge: 1.0)
+                input(yaw: nil, pitch: nil, cameraYaw: 0, poseAge: 1.0)
             ) {
                 last = command
             }
