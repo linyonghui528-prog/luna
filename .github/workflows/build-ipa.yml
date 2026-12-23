@@ -9,8 +9,6 @@ name: build-ipa
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
 
 # 同一分支只保留最新一次运行，避免推送+手动触发叠成两条抢同一个 macOS runner
 concurrency:
