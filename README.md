@@ -76,7 +76,7 @@ cd LunaMotion/Core
 swift test
 ```
 
-41 个测试，当前全通过（含录制命令体、录制状态两种解析形态、计时格式、云台回复字段编号、H.264/H.265 码流组装）。CI 里这一步设了 `continue-on-error`，看"绿勾"不算数，要翻日志末尾的 `Executed 41 tests, with 0 failures`。
+43 个测试，当前全通过（含录制命令体、录制状态两种解析形态、计时格式、云台回复字段编号、H.264/H.265 码流组装）。CI 里这一步设了 `continue-on-error`，看"绿勾"不算数，要翻日志末尾的 `Executed 43 tests, with 0 failures`。
 
 不装 Swift 也能验证字节层：
 
