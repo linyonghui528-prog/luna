@@ -166,8 +166,7 @@ final class LiveMonitor: @unchecked Sendable {
         }
     }
 
-    private func handleDecoded(_ image: CVImageBuffer?, status: OSStatus, ticket: Ticket) {
-        let pixel = image as? CVPixelBuffer
+    private func handleDecoded(_ pixel: CVImageBuffer?, status: OSStatus, ticket: Ticket) {
         queue.async { [self] in
             inFlight.signal()
             guard ticket.generation == generation else { return }
