@@ -4,12 +4,15 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @Environment(\.scenePhase) private var scenePhase
+    /// 导出日志用的分享面板开关
+    @State private var isExportingLog = false
 
     var body: some View {
         NavigationStack {
             Form {
-                connectionSection
+                versionSection
                 monitorSection
+                connectionSection
                 recordingSection
                 trackingSection
                 tuningSection
@@ -23,6 +26,22 @@ struct ContentView: View {
                     model.stopMonitor(notifyCamera: true)
                 }
             }
+            .sheet(isPresented: $isExportingLog) {
+                ShareSheet(items: [model.logFileURL])
+            }
+        }
+    }
+
+    // MARK: - 版本（一眼确认装的是不是新包）
+
+    private var versionSection: some View {
+        Section {
+            row("App 版本", model.versionText)
+            row("日志文件", "Documents/\(LunaLog.directoryName)/\(LunaLog.logFileName)")
+        } header: {
+            Text("本版包含：监视器画面 + 日志导出")
+        } footer: {
+            Text("如果「App 版本」不是 \(AppModel.buildTag)，说明手机上跑的还是旧包——请先删掉旧 App 再装这次给的 IPA。")
         }
     }
 
@@ -30,9 +49,10 @@ struct ContentView: View {
 
     private var monitorSection: some View {
         Section {
+            // 固定高度：UIViewRepresentable 没有固有尺寸，只靠 aspectRatio 在某些 iOS 上会塌成 0 高
             LivePreviewView(surface: model.previewSurface)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .frame(maxWidth: .infinity)
+                .frame(height: 210)
                 .background(Color.black)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(alignment: .topLeading) {
@@ -44,6 +64,7 @@ struct ContentView: View {
                             .padding(8)
                     }
                 }
+                .listRowInsets(EdgeInsets())
 
             Button {
                 model.toggleMonitor()
@@ -69,6 +90,14 @@ struct ContentView: View {
                 Button("复制诊断") { model.copyDiagnostics() }
             }
             .buttonStyle(.bordered)
+
+            Button {
+                isExportingLog = true
+            } label: {
+                Label("导出日志文件", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
         } header: {
             Text("监视器")
         } footer: {
@@ -219,7 +248,9 @@ struct ContentView: View {
 
     private var logSection: some View {
         Section {
-            ShareLink(item: model.logFileURL) {
+            Button {
+                isExportingLog = true
+            } label: {
                 Label("导出日志文件", systemImage: "square.and.arrow.up")
             }
             Button {
@@ -241,7 +272,7 @@ struct ContentView: View {
         } header: {
             Text("日志")
         } footer: {
-            Text("日志同时写在 App 的 Documents/LunaMotion/luna-log.txt，点「导出日志文件」可以直接发出去；码流前 1 MB 也存成了同目录的 media-sample.bin。出问题只要把这份 txt 发过来就够定位。")
+            Text("日志同时写在 App 的 Documents/LunaMotion/luna-log.txt（也能从“文件”App 里取），点「导出日志文件」直接分享出去；码流前 1 MB 存在同目录的 media-sample.bin。")
         }
     }
 

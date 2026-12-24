@@ -78,6 +78,16 @@ final class AppModel: ObservableObject {
 
     var canTrack: Bool { linkState == .ready && motion.isAvailable }
 
+    /// 和 Info.plist 里的版本号保持一致，界面上直接显示，用来确认手机上装的是不是这一版。
+    static let buildTag = "0.2 (5)"
+
+    var versionText: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
+    }
+
     // MARK: - 连接
 
     func connect() {
