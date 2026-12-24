@@ -214,6 +214,17 @@ public enum LunaBody {
     ]
 }
 
+/// cmd 8 `GetOptions` 的请求正文。
+///
+/// 空正文的 cmd 8 在实机上拿不到有效回复，社区实现都是带一组字段去问。
+/// 开图传前问一遍"拍摄视图 + 拍摄状态 + 预览配置"，相机才会真的把预览管线拉起来。
+public enum LunaOptionsBody {
+    /// `08 30 08 0F 08 0B`：field 1 连续三次（48 / 15 / 11）
+    public static let captureView: [UInt8] = [0x08, 0x30, 0x08, 0x0F, 0x08, 0x0B]
+    /// `08 1E`：field 1 = 30，问固件版本
+    public static let firmware: [UInt8] = [0x08, 0x1E]
+}
+
 // MARK: - 回复解析
 
 public struct GimbalReadback: Equatable {

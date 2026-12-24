@@ -56,12 +56,23 @@ struct ContentView: View {
             .tint(model.isLiveOn ? .red : .accentColor)
             .disabled(!model.canMonitor && !model.isLiveOn)
 
-            row("画面", model.liveSummaryText)
-            row("已收码流", model.liveBytesText)
+            row("状态", model.liveSummaryText)
+            row("媒体包", "\(model.live.packets) 个 · \(model.liveBytesText)")
+            row("子流", model.substreamText)
+            row("编码 / 分辨率", "\(model.live.codec?.title ?? "未判定") · \(model.live.resolutionText)")
+            row("解出帧数", "\(model.live.frames)（关键帧 \(model.live.keyFrames)）")
+
+            HStack {
+                Button("重开图传") { model.startMonitor(attempt: model.liveAttempt + 1) }
+                    .disabled(!model.linkState.isReady)
+                Spacer()
+                Button("复制诊断") { model.copyDiagnostics() }
+            }
+            .buttonStyle(.bordered)
         } header: {
             Text("监视器")
         } footer: {
-            Text("画面走相机同一条 TCP 链路（子流 0x20，H.264/H.265 由系统解）。连上会自动开；退到后台会关，免得相机一直编码发热。开不出画面时先确认相机停在拍摄视图、没有别的 App 占着连接。")
+            Text("开流顺序：cmd 8 → cmd 15 → 等 2 s → cmd 118 → cmd 1；没画面会每 4 秒换一套编码参数自动重开，最多 4 次。若「媒体包」一直是 0，说明相机没推流；有包没帧，日志里会写清是等参数集还是解码失败。")
         }
     }
 
@@ -207,16 +218,30 @@ struct ContentView: View {
     // MARK: - 日志
 
     private var logSection: some View {
-        Section("日志") {
+        Section {
+            ShareLink(item: model.logFileURL) {
+                Label("导出日志文件", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                model.copyDiagnostics()
+            } label: {
+                Label("复制诊断到剪贴板", systemImage: "doc.on.doc")
+            }
+            Button("清空日志", role: .destructive) { model.clearLog() }
+
             if model.logLines.isEmpty {
                 Text("（空）").foregroundStyle(.secondary)
             } else {
-                ForEach(Array(model.logLines.enumerated().reversed()), id: \.offset) { _, line in
+                ForEach(Array(model.logLines.enumerated().reversed().prefix(40)), id: \.offset) { _, line in
                     Text(line)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
             }
+        } header: {
+            Text("日志")
+        } footer: {
+            Text("日志同时写在 App 的 Documents/LunaMotion/luna-log.txt，点「导出日志文件」可以直接发出去；码流前 1 MB 也存成了同目录的 media-sample.bin。出问题只要把这份 txt 发过来就够定位。")
         }
     }
 

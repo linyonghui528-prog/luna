@@ -39,6 +39,8 @@ public final class LunaLink: @unchecked Sendable {
     public var onCaptureStatus: ((CaptureStatus) -> Void)?
     /// 图传码流片段（已剥掉 9 字节内层头），在链路队列上回调，不要在里头做重活。
     public var onVideoChunk: (([UInt8]) -> Void)?
+    /// 原始媒体载荷（含 9 字节内层头），诊断用：首次出现非视频子流时上层可以落盘看看结构。
+    public var onRawMedia: ((UInt8, [UInt8]) -> Void)?
     /// `cmd 1` 被拒（多半是编码参数那套固件不吃），上层可以换备用参数重试。
     public var onLiveStreamRejected: (() -> Void)?
     public var onLog: ((String) -> Void)?
@@ -60,6 +62,18 @@ public final class LunaLink: @unchecked Sendable {
     private var lastUnknownSubstream: UInt8?
     /// 收到过多少字节图传，用来判断"开了但没画面"。
     public private(set) var videoBytes: Int = 0
+    /// 媒体帧（type=1）个数，含非视频子流。
+    public private(set) var mediaFrames: Int = 0
+    /// 视频子流（0x20）帧数。
+    public private(set) var videoFrames: Int = 0
+    /// 各子流出现次数，诊断"相机到底推了什么"。
+    public private(set) var substreamCounts: [UInt8: Int] = [:]
+    /// 最后一个媒体帧的载荷长度。
+    public private(set) var lastMediaSize: Int = 0
+    /// 分帧器的坏帧计数（校验和/头部不合法）。
+    public var reassemblerProblems: (badChecksums: Int, rejectedHeaders: Int) {
+        (reassembler.badChecksums, reassembler.rejectedHeaders)
+    }
 
     private enum PendingCommand {
         case getAngle
@@ -88,11 +102,22 @@ public final class LunaLink: @unchecked Sendable {
             self.sequence = 0
             self.requestID = 1
             self.pending.removeAll()
+            self.mediaFrames = 0
+            self.videoFrames = 0
+            self.videoBytes = 0
+            self.substreamCounts.removeAll()
+            self.lastMediaSize = 0
+            self.lastUnknownSubstream = nil
             self.setState(.connecting)
             self.log("连接 \(self.configuration.host):\(self.configuration.port)")
 
-            let parameters = NWParameters.tcp
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            tcp.connectionTimeout = 8
+            let parameters = NWParameters(tls: nil, tcp: tcp)
             parameters.allowLocalEndpointReuse = true
+            // 相机 Wi-Fi 没有外网，别让系统把连接挑到蜂窝上去
+            parameters.prohibitedInterfaceTypes = [.cellular]
             let endpoint = NWEndpoint.Host(self.configuration.host)
             let port = NWEndpoint.Port(rawValue: self.configuration.port) ?? 6666
             let connection = NWConnection(host: endpoint, port: port, using: parameters)
@@ -192,21 +217,39 @@ public final class LunaLink: @unchecked Sendable {
 
     // MARK: - 图传（监视器）
 
-    /// 打开图传：先 cmd 118 `{1:5}` 切拍摄视图，0.3 s 后 cmd 1 开编码器。
+    /// 打开图传，顺序按社区实机实现：
     ///
-    /// `fallback = true` 时用另一套编码参数（相机拒绝主用那套时退到这里）。
-    public func startLiveStream(fallback: Bool = false) {
+    /// `cmd 8`（拍摄视图那组选项）→ `cmd 15`（读拍摄状态）→ **等 2 s** → `cmd 118 {1:5}`（切拍摄视图）
+    /// → `cmd 1`（开编码器，正文是编码参数）。
+    ///
+    /// 那 2 秒不是客气话：相机要真正切进拍摄视图并拉起预览管线，早发 `cmd 1` 会被丢掉或回 500，
+    /// 表现就是"命令说受理了，但一个媒体包都不来"。`fallback = true` 用另一套编码参数。
+    public func openLiveStream(fallback: Bool = false) {
         queue.async { [weak self] in
-            guard let self, self.state.isReady else { return }
-            self.send(code: LunaCommand.setAccessCameraFileState, body: LunaBody.wakeGimbal, kind: .other)
-            self.queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, self.state.isReady else {
+                self?.log("链路还没就绪，开不了图传")
+                return
+            }
+            self.log("打开图传：cmd 8 → cmd 15 → 等 2 s → cmd 118 → cmd 1\(fallback ? "（备用参数）" : "")")
+            self.send(code: LunaCommand.getOptions, body: LunaOptionsBody.captureView, kind: .other)
+            self.send(code: LunaCommand.getCaptureStatus, body: [], kind: .captureStatus)
+
+            self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self, self.state.isReady else { return }
-                self.log(fallback ? "打开图传（备用参数）" : "打开图传")
-                self.send(code: LunaCommand.startLiveStream,
-                          body: fallback ? LunaLiveBody.startFallback : LunaLiveBody.startPrimary,
-                          kind: .liveStream)
+                self.send(code: LunaCommand.setAccessCameraFileState, body: LunaBody.wakeGimbal, kind: .other)
+                self.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self, self.state.isReady else { return }
+                    self.send(code: LunaCommand.startLiveStream,
+                              body: fallback ? LunaLiveBody.startFallback : LunaLiveBody.startPrimary,
+                              kind: .liveStream)
+                }
             }
         }
+    }
+
+    /// 兼容旧调用点。
+    public func startLiveStream(fallback: Bool = false) {
+        openLiveStream(fallback: fallback)
     }
 
     /// 关图传：cmd 2 空正文。相机不停编码就会一直发热、吃电量。
@@ -307,15 +350,23 @@ public final class LunaLink: @unchecked Sendable {
             guard let message = UCD2Message(frame: frame) else { return }
             handleMessage(message)
         case .media:
-            guard let chunk = LunaMedia.videoChunk(from: frame.payload) else {
-                // 其他子流（缩略图、音频等）本原型不用，只在第一次出现时记一笔
-                if let sub = LunaMedia.substream(of: frame.payload), sub != lastUnknownSubstream {
+            mediaFrames += 1
+            lastMediaSize = frame.payload.count
+            if let sub = LunaMedia.substream(of: frame.payload) {
+                substreamCounts[sub, default: 0] += 1
+                if sub != LunaMedia.videoSubstream, sub != lastUnknownSubstream {
                     lastUnknownSubstream = sub
-                    log("图传子流 \(String(format: "0x%02X", sub)) 未使用")
+                    log("图传子流 \(String(format: "0x%02X", sub)) 未使用，载荷 \(UCD2.hex(frame.payload, limit: 24))")
                 }
-                return
+                let raw = onRawMedia
+                if mediaFrames <= 4 { raw?(sub, frame.payload) }
             }
+            guard let chunk = LunaMedia.videoChunk(from: frame.payload) else { return }
+            videoFrames += 1
             videoBytes &+= chunk.count
+            if videoFrames == 1 {
+                log("收到第一个视频包：\(chunk.count) 字节，起始 \(UCD2.hex(chunk, limit: 12))")
+            }
             let callback = onVideoChunk
             callback?(chunk)
         }
@@ -332,11 +383,12 @@ public final class LunaLink: @unchecked Sendable {
         }
 
         let kind = pending.removeValue(forKey: message.requestID)
+        logReply(message, kind: kind)
 
         guard message.isSuccess else {
             if message.isRejected {
-                log("命令 \(message.code) 被拒绝 (id \(message.requestID))")
-                if kind == .liveStream, message.code == LunaCommand.startLiveStream {
+                log("命令 \(message.code) 被拒绝 (id \(message.requestID))，回复 \(UCD2.hex(message.body, limit: 24))")
+                if message.code == LunaCommand.startLiveStream {
                     // 主用那套编码参数被拒 → 让上层换备用参数再试一次
                     let refused = onLiveStreamRejected
                     DispatchQueue.main.async { refused?() }
@@ -393,9 +445,10 @@ public final class LunaLink: @unchecked Sendable {
     }
 
     private func sendHandshake() {
-        send(code: LunaCommand.getOptions, body: [], kind: .other)
+        // cmd 8 要带字段：空正文的 GetOptions 实机上拿不到有效回复，
+        // 而相机读到这几个字段才会把管线切到"拍摄视图"
+        send(code: LunaCommand.getOptions, body: LunaOptionsBody.captureView, kind: .other)
         send(code: LunaCommand.getCaptureStatus, body: [], kind: .captureStatus)
-        send(code: LunaCommand.setAccessCameraFileState, body: LunaBody.wakeGimbal, kind: .other)
         send(code: LunaCommand.checkAuthorization, body: [], kind: .authorization)
         // 有的固件对 cmd 39 不做回复，兜底 1.5 s 后直接视作就绪
         queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -465,6 +518,25 @@ public final class LunaLink: @unchecked Sendable {
     private func log(_ message: String) {
         let callback = onLog
         DispatchQueue.main.async { callback?(message) }
+    }
+
+    /// 回复日志。10 Hz 读角度、摇杆这类高频命令不记，只记和"能不能出图"相关的几条，
+    /// 否则日志会被刷满，反而看不到关键信息。
+    private func logReply(_ message: UCD2Message, kind: PendingCommand?) {
+        switch kind {
+        case .some(.getAngle), .some(.setAngle), .some(.move):
+            return
+        default:
+            break
+        }
+        switch message.code {
+        case LunaCommand.startLiveStream, LunaCommand.stopLiveStream,
+             LunaCommand.getOptions, LunaCommand.setAccessCameraFileState,
+             LunaCommand.checkAuthorization, LunaCommand.requestAuthorization:
+            log("← cmd \(message.code) 回复 \(UCD2.hex(message.body, limit: 32))")
+        default:
+            break
+        }
     }
 
     private func releaseOnClose() {

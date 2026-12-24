@@ -1,6 +1,7 @@
 import Foundation
 import LunaMotionCore
 import SwiftUI
+import UIKit
 
 /// 把"姿态 → 控制律 → TCP 指令"串起来的那一层。
 /// 30 Hz 出指令，10 Hz 读角度，全部在串行主线程定时器上跑，够用也够好查。
@@ -36,10 +37,12 @@ final class AppModel: ObservableObject {
     /// 用户/自动打开了图传（相机端编码器开着）。
     @Published private(set) var isLiveOn = false
     @Published private(set) var liveFallbackTried = false
+    /// 已经自动重试过几次开流。
+    @Published private(set) var liveAttempt = 0
     /// 画面渲染层，交给 SwiftUI 的预览视图挂载。
     let previewSurface = PreviewSurface()
 
-    @Published var mode: ControlMode = .velocity { didSet { applyConfiguration() } }
+    var mode: ControlMode = .velocity { didSet { applyConfiguration() } }
     @Published var captureMode: LunaCaptureMode = .normal
     @Published var panDegPerSecondPerUnit: Double = 0.72 { didSet { applyConfiguration() } }
     @Published var tiltDegPerSecondPerUnit: Double = 0.60 { didSet { applyConfiguration() } }
@@ -198,16 +201,21 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startMonitor(fallback: Bool = false) {
+    /// `attempt`：0 = 主用参数，1 = 备用参数，2 以上交替。相机偶尔会把第一次 `cmd 1` 吞掉，
+    /// 所以没画面就按 4 s 节奏重开，最多 4 次，每次换一套参数。
+    func startMonitor(attempt: Int = 0) {
         guard linkState.isReady else {
             appendLog("链路还没就绪，先连上相机再看画面")
             return
         }
-        liveFallbackTried = fallback
+        liveAttempt = attempt
+        liveFallbackTried = attempt > 0
         isLiveOn = true
         monitor.reset()
         previewSurface.flush()
-        link.startLiveStream(fallback: fallback)
+        let fallback = attempt % 2 == 1
+        appendLog("打开监视器（第 \(attempt + 1) 次，\(fallback ? "备用" : "主用")编码参数）")
+        link.openLiveStream(fallback: fallback)
         scheduleLiveWatchdog()
     }
 
@@ -225,42 +233,57 @@ final class AppModel: ObservableObject {
         appendLog("监视器已关闭")
     }
 
-    /// 开了图传但 6 s 没画面：多半是相机不吃主用那套编码参数，换备用参数再试一次。
+    /// 开了图传但 4 s 没画面：换参数重开，最多 4 次。4 次都没画面就把现状写进日志，
+    /// 用户导出日志后能直接看出卡在哪一步（没收到包 / 没参数集 / 解码失败）。
     private func scheduleLiveWatchdog() {
         liveWatchdog?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let self, self.isLiveOn, self.live.frames == 0 else { return }
-                guard !self.liveFallbackTried else {
-                    self.appendLog("图传开了但一直没画面：检查相机是否在拍摄视图、是否被别的 App 占着连接")
+                if self.liveAttempt < 3 {
+                    let next = self.liveAttempt + 1
+                    self.appendLog("4 秒没画面，第 \(next + 1) 次重开图传")
+                    self.startMonitor(attempt: next)
                     return
                 }
-                self.appendLog("图传 6 秒没画面，换备用编码参数重试")
-                self.startMonitor(fallback: true)
+                self.appendLog("图传开了 4 次都没画面，停在：\(self.live.statusText)")
+                self.appendLog("诊断：包 \(self.live.packets)、字节 \(self.link.videoBytes)、"
+                    + "子流 \(self.substreamText)、坏帧 \(self.link.reassemblerProblems.badChecksums)")
+                self.appendLog("把日志导出来发我，一眼能定位是相机没推流还是解码没成")
             }
         }
         liveWatchdog = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
     }
 
     private func wireMonitor() {
         // 图传片段到达时链路队列直接在跑，这里只把字节丢进解码管线，不做格式化
         let monitor = self.monitor
         let surface = self.previewSurface
-        link.onVideoChunk = { chunk in monitor.ingest(chunk) }
+        link.onVideoChunk = { chunk in
+            monitor.ingest(chunk)
+            // 前 1 MB 码流落盘：万一参数集/封装和预期不一样，有这个文件能离线看
+            LunaLog.shared.capture(chunk)
+        }
+        link.onRawMedia = { substream, payload in
+            guard substream != LunaMedia.videoSubstream else { return }
+            LunaLog.shared.log("媒体子流 0x\(String(format: "%02X", substream)) 载荷 \(UCD2.hex(payload, limit: 24))", tag: "media")
+        }
 
+        monitor.onLog = { [weak self] line in
+            Task { @MainActor in self?.appendLog(line) }
+        }
         monitor.onSnapshot = { [weak self] snapshot in
-            // monitor 已在主线程回调，这里再显式跳一次活动 actor，保持和其余回调一致
             Task { @MainActor in self?.applyLiveSnapshot(snapshot) }
         }
-        monitor.onSample = { sample in
-            surface.enqueue(sample)
+        monitor.onFrame = { pixel in
+            surface.display(pixel)
         }
         link.onLiveStreamRejected = { [weak self] in
             Task { @MainActor in
-                guard let self, self.isLiveOn, !self.liveFallbackTried else { return }
-                self.appendLog("相机拒绝了主用编码参数，换备用参数")
-                self.startMonitor(fallback: true)
+                guard let self, self.isLiveOn, self.liveAttempt < 3 else { return }
+                self.appendLog("相机拒绝了这套编码参数，换另一套重试")
+                self.startMonitor(attempt: self.liveAttempt + 1)
             }
         }
     }
@@ -275,14 +298,41 @@ final class AppModel: ObservableObject {
 
     var liveSummaryText: String {
         guard isLiveOn else { return "监视器关闭" }
-        if let message = live.message { return message }
-        guard live.frames > 0 else { return "已开图传，等画面…" }
-        return "\(live.resolutionText) · \(String(format: "%.0f", liveFPS)) fps · \(live.codec?.title ?? "?")"
+        return live.statusText
     }
 
     var liveBytesText: String {
         liveStatsFormatter.string(fromByteCount: Int64(live.bytes))
     }
+
+    /// 相机推了哪些子流。只推了非 0x20 的子流 = 视频流的开关没打开。
+    var substreamText: String {
+        guard !link.substreamCounts.isEmpty else { return "无" }
+        return link.substreamCounts
+            .sorted { $0.key < $1.key }
+            .map { String(format: "0x%02X×%d", $0.key, $0.value) }
+            .joined(separator: " ")
+    }
+
+    /// 界面和「复制诊断」共用的一份现状。
+    var liveDiagnostics: [String] {
+        [
+            "链路：\(linkState)",
+            "监视器：\(isLiveOn ? "开" : "关")（第 \(liveAttempt + 1) 次尝试）",
+            "状态：\(live.statusText)",
+            "媒体包：\(live.packets) 个 / \(liveBytesText)",
+            "子流：\(substreamText)",
+            "编码：\(live.codec?.title ?? "未判定")，参数集 \(live.parameterSetCount) 个，分辨率 \(live.resolutionText)",
+            "解出帧数：\(live.frames)（关键帧 \(live.keyFrames)）",
+            "分帧坏帧：\(link.reassemblerProblems.badChecksums)",
+        ]
+    }
+
+    var diagnosticsText: String {
+        liveDiagnostics.joined(separator: "\n")
+    }
+
+    var logFileURL: URL { LunaLog.shared.logURL }
 
     // MARK: - 定时循环
 
@@ -451,8 +501,24 @@ final class AppModel: ObservableObject {
     }
 
     private func appendLog(_ line: String) {
+        // 一份给界面，一份落盘（带毫秒时间戳），导出后可直接看出时序
+        LunaLog.shared.log(line, tag: "app")
         let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         logLines.append("\(stamp)  \(line)")
-        if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
+        if logLines.count > 400 { logLines.removeFirst(logLines.count - 400) }
+    }
+
+    /// 把现状 + 最近日志复制到剪贴板，方便直接粘给我。
+    func copyDiagnostics() {
+        let text = (liveDiagnostics + ["", "—— 最近日志 ——"] + logLines.suffix(80))
+            .joined(separator: "\n")
+        UIPasteboard.general.string = text
+        appendLog("诊断信息已复制到剪贴板")
+    }
+
+    func clearLog() {
+        logLines.removeAll()
+        LunaLog.shared.clear()
+        appendLog("日志已清空")
     }
 }

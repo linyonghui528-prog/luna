@@ -21,6 +21,17 @@ final class AnnexBTests: XCTestCase {
         XCTAssertTrue(LunaLiveBody.stop.isEmpty)
     }
 
+    /// 开流前的准备命令：cmd 8 必须带字段，cmd 118 是拍摄视图 `{1:5}`
+    func testLiveOpenSequenceBodies() {
+        XCTAssertEqual(LunaOptionsBody.captureView, [0x08, 0x30, 0x08, 0x0F, 0x08, 0x0B])
+        XCTAssertEqual(LunaBody.wakeGimbal, [0x08, 0x05])
+    }
+
+    func testHexTruncation() {
+        XCTAssertEqual(UCD2.hex([0x00, 0x0A], limit: 4), "00 0a")
+        XCTAssertEqual(UCD2.hex([0x01, 0x02, 0x03], limit: 2), "01 02 …(共 3 字节)")
+    }
+
     // MARK: - 媒体帧内层头
 
     func testVideoChunkStripsHeader() {

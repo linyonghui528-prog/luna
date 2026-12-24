@@ -1,37 +1,30 @@
-import AVFoundation
-import Combine
+import CoreVideo
 import SwiftUI
 import UIKit
 
-/// 承载 `AVSampleBufferDisplayLayer` 的视图。
+/// 画面承载层。
 ///
-/// 用 display layer 而不是 Metal：系统自己解 H.264/H.265、自己按 `videoGravity` 缩放，
-/// 监视器要的就是"低延迟、别黑屏"，不需要调色管线介入。
+/// 解码在 `LiveMonitor` 里用 `VTDecompressionSession` 做完，这里只负责把 `CVPixelBuffer`
+/// 挂到 `CALayer.contents`（Core Animation 原生支持 IOSurface 背衬的像素缓冲，零拷贝）。
+/// 比 `AVSampleBufferDisplayLayer` 少一层"图层自己再解一次"的环节，出问题也能立刻看出来。
 final class PreviewSurface: ObservableObject {
-    let layer = AVSampleBufferDisplayLayer()
-    @Published private(set) var failureText: String?
+    let view = PreviewUIView()
 
-    init() {
-        layer.videoGravity = .resizeAspect
-        layer.backgroundColor = UIColor.black.cgColor
-    }
-
-    func enqueue(_ sample: CMSampleBuffer) {
-        if layer.status == .failed {
-            failureText = layer.error?.localizedDescription ?? "解码器异常"
-            layer.flush()
-        }
-        // 后台回来时解码器需要一次 flush 才能继续
-        if layer.requiresFlushToResumeDecoding {
-            layer.flush()
-        }
-        guard layer.isReadyForMoreMediaData else { return }  // 直播丢帧比排队好
-        layer.enqueue(sample)
-        if failureText != nil { failureText = nil }
+    func display(_ pixelBuffer: CVPixelBuffer) {
+        view.show(pixelBuffer)
     }
 
     func flush() {
-        layer.flush()
+        view.show(nil)
+    }
+
+    /// 有画面时给界面显示尺寸，没有就 nil。
+    var currentSize: CGSize? {
+        guard let buffer = view.currentBuffer else { return nil }
+        return CGSize(
+            width: CVPixelBufferGetWidth(buffer),
+            height: CVPixelBufferGetHeight(buffer)
+        )
     }
 }
 
@@ -39,33 +32,56 @@ struct LivePreviewView: UIViewRepresentable {
     let surface: PreviewSurface
 
     func makeUIView(context: Context) -> PreviewUIView {
-        let view = PreviewUIView()
-        view.attach(surface.layer)
-        return view
+        surface.view
     }
 
-    func updateUIView(_ view: PreviewUIView, context: Context) {
-        view.attach(surface.layer)
-    }
+    func updateUIView(_ view: PreviewUIView, context: Context) {}
 }
 
 final class PreviewUIView: UIView {
-    private weak var attached: CALayer?
+    private let videoLayer = CALayer()
+    private let placeholder = UILabel()
+    private(set) var currentBuffer: CVPixelBuffer?
 
-    func attach(_ layer: CALayer) {
-        guard attached !== layer else { return }
-        attached?.removeFromSuperlayer()
-        layer.frame = bounds
-        self.layer.addSublayer(layer)
-        attached = layer
-        setNeedsLayout()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+
+        videoLayer.contentsGravity = .resizeAspect
+        videoLayer.backgroundColor = UIColor.black.cgColor
+        videoLayer.masksToBounds = true
+        layer.addSublayer(videoLayer)
+
+        placeholder.text = "无画面"
+        placeholder.textColor = .white.withAlphaComponent(0.5)
+        placeholder.font = .systemFont(ofSize: 13)
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(placeholder)
+        NSLayoutConstraint.activate([
+            placeholder.centerXAnchor.constraint(equalTo: centerXAnchor),
+            placeholder.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("从 xib 里加载这个视图没有意义")
+    }
+
+    func show(_ pixelBuffer: CVPixelBuffer?) {
+        currentBuffer = pixelBuffer
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.contents = pixelBuffer
+        CATransaction.commit()
+        placeholder.isHidden = pixelBuffer != nil
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        attached?.frame = bounds
+        videoLayer.frame = bounds
         CATransaction.commit()
     }
 }

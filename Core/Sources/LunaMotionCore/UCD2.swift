@@ -47,6 +47,12 @@ public enum UCD2 {
         }
         return value
     }
+
+    /// 日志/诊断用的十六进制。`limit` 只截显示长度，尾巴上会标明总长。
+    public static func hex(_ bytes: [UInt8], limit: Int = 32) -> String {
+        let head = bytes.prefix(limit).map { String(format: "%02x", $0) }.joined(separator: " ")
+        return bytes.count > limit ? "\(head) …(共 \(bytes.count) 字节)" : head
+    }
 }
 
 // MARK: - 编码
